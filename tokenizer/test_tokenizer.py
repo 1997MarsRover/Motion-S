@@ -18,6 +18,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import logging
+from sklearn.decomposition import PCA
 
 from encoder import MotionEncoder, MotionDecoder
 
@@ -167,7 +168,7 @@ def pad_sequence_to_divisible(sequence, downsampling_ratio=4):
     return padded_sequence, original_length
 
 
-def reconstruct_sequence(encoder, decoder, sequence, device, downsampling_ratio=4):
+def reconstruct_sequence(encoder, decoder, sequence, device, downsampling_ratio=4, logger=None):
     """
     Encode and decode a sequence.
     
@@ -177,13 +178,16 @@ def reconstruct_sequence(encoder, decoder, sequence, device, downsampling_ratio=
         sequence: (N, D) numpy array
         device: Device to run on
         downsampling_ratio: Downsampling ratio
-    
+        logger: Logger instance
     Returns:
         original: (N, D) numpy array (original, possibly padded)
         reconstructed: (N, D) numpy array (reconstructed)
         latent: (latent_dim, n) numpy array (latent representation)
         compression_ratio: Compression ratio
     """
+    if logger:
+        logger.info("Reconstructing sequence...")
+    
     # Pad sequence
     padded_sequence, original_length = pad_sequence_to_divisible(sequence, downsampling_ratio)
     
@@ -203,9 +207,15 @@ def reconstruct_sequence(encoder, decoder, sequence, device, downsampling_ratio=
     latent_np = latent.squeeze(0).cpu().numpy()
     
     # Calculate compression ratio
+    n_tokens = latent_np.shape[1]
+    temporal_cr = original_length / n_tokens
     original_size = original_np.shape[0] * original_np.shape[1]
     latent_size = latent_np.shape[0] * latent_np.shape[1]
     compression_ratio = original_size / latent_size
+
+    if logger:
+        logger.info(f" Compression: {original_length}→{n_tokens} tokens "
+                    f"({temporal_cr:.1f}× temporal, {compression_ratio:.2f}× overall)")
     
     return original_np, reconstructed_np, latent_np, compression_ratio, original_length
 
@@ -245,9 +255,14 @@ def compute_metrics(original, reconstructed, original_length=None):
     # Correlation (average across dimensions)
     correlations = []
     for i in range(original.shape[1]):
-        if np.std(original[:, i]) > 1e-6 and np.std(reconstructed[:, i]) > 1e-6:
-            corr = np.corrcoef(original[:, i], reconstructed[:, i])[0, 1]
+        o = original[:, i]
+        r = reconstructed[:, i]
+        std_o, std_r = np.std(o), np.std(r)
+        if std_o > 1e-6 and std_r > 1e-6:          # <-- NEW
+            corr = np.corrcoef(o, r)[0, 1]
             correlations.append(corr)
+        else:
+            correlations.append(0.0)               # treat as no correlation
     avg_correlation = np.mean(correlations) if correlations else 0.0
     
     # R² Score (coefficient of determination)
@@ -286,8 +301,8 @@ def plot_reconstruction(original, reconstructed, metrics, latent, sample_idx,
     D = original.shape[1]
     dims_to_plot = min(num_dims_to_plot, D)
     
-    fig = plt.figure(figsize=(16, 12))
-    gs = GridSpec(4, 2, figure=fig, hspace=0.3, wspace=0.3)
+    fig = plt.figure(figsize=(16, 14))
+    gs = GridSpec(5, 2, figure=fig, hspace=0.3, wspace=0.3)
     
     # Plot 1: First few dimensions over time
     ax1 = fig.add_subplot(gs[0, :])
@@ -326,9 +341,57 @@ def plot_reconstruction(original, reconstructed, metrics, latent, sample_idx,
     ax4.set_title(f'Latent Representation (Shape: {latent.shape})')
     plt.colorbar(im, ax=ax4)
     
-    # Plot 5: Metrics text
+    # Plot 5: PCA latent trajectory
     ax5 = fig.add_subplot(gs[3, :])
-    ax5.axis('off')
+    # Transpose latent to (n, latent_dim) for PCA: each time step is a sample
+    latent_transposed = latent.T  # (n, latent_dim)
+    
+    # Only use non-padded frames for PCA
+    n_frames = min(original_length, latent_transposed.shape[0])
+    latent_for_pca = latent_transposed[:n_frames]
+    
+    if latent_for_pca.shape[1] >= 2:
+        # Apply PCA to reduce to 2D
+        pca = PCA(n_components=2)
+        latent_2d = pca.fit_transform(latent_for_pca)
+        
+        # Create scatter plot with trajectory colored by time
+        scatter = ax5.scatter(latent_2d[:, 0], latent_2d[:, 1], 
+                             c=range(n_frames), cmap='viridis', 
+                             s=30, alpha=0.7, edgecolors='black', linewidths=0.5)
+        
+        # Draw trajectory lines
+        ax5.plot(latent_2d[:, 0], latent_2d[:, 1], 
+                'gray', alpha=0.3, linewidth=1, linestyle='--')
+        
+        # Mark start and end
+        ax5.scatter(latent_2d[0, 0], latent_2d[0, 1], 
+                   c='green', s=200, marker='o', 
+                   edgecolors='black', linewidths=2, label='Start', zorder=5)
+        ax5.scatter(latent_2d[-1, 0], latent_2d[-1, 1], 
+                   c='red', s=200, marker='s', 
+                   edgecolors='black', linewidths=2, label='End', zorder=5)
+        
+        ax5.set_xlabel(f'PC1 (explained variance: {pca.explained_variance_ratio_[0]:.2%})')
+        ax5.set_ylabel(f'PC2 (explained variance: {pca.explained_variance_ratio_[1]:.2%})')
+        ax5.set_title(f'PCA Latent Trajectory (2D projection, {n_frames} frames)')
+        ax5.legend()
+        ax5.grid(True, alpha=0.3)
+        plt.colorbar(scatter, ax=ax5, label='Frame Index')
+        
+        # Add explained variance info to title or as text
+        total_variance = pca.explained_variance_ratio_.sum()
+        ax5.text(0.02, 0.98, f'Total explained variance: {total_variance:.2%}',
+                transform=ax5.transAxes, verticalalignment='top',
+                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    else:
+        ax5.text(0.5, 0.5, 'Insufficient dimensions for PCA\n(need at least 2)', 
+                ha='center', va='center', transform=ax5.transAxes)
+        ax5.set_title('PCA Latent Trajectory (Not Available)')
+    
+    # Plot 6: Metrics text
+    ax6 = fig.add_subplot(gs[4, :])
+    ax6.axis('off')
     metrics_text = f"""
     Reconstruction Metrics:
     ─────────────────────────────────────────────────
@@ -347,11 +410,12 @@ def plot_reconstruction(original, reconstructed, metrics, latent, sample_idx,
     Feature Dims:     {D}
     Latent Shape:     {latent.shape}
     """
-    ax5.text(0.1, 0.5, metrics_text, fontsize=11, family='monospace',
+    ax6.axis('off')
+    ax6.text(0.1, 0.5, metrics_text, fontsize=11, family='monospace',
              verticalalignment='center')
     
     plt.suptitle(f'Motion Tokenizer Test - Sample {sample_idx}', 
-                 fontsize=16, fontweight='bold', y=0.995)
+                 fontsize=16, fontweight='bold', y=0.998)
     
     plt.savefig(output_path, dpi=150, bbox_inches='tight')
     plt.close()
