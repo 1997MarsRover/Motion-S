@@ -12,9 +12,11 @@ import sys
 import argparse
 import numpy as np
 import json
+import logging
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 import glob
+from tqdm import tqdm
 
 # Import pipeline modules
 from parser import parse_bvh, compute_channel_starts, forward_kinematics
@@ -25,23 +27,34 @@ from feat_ext import (
 from center import compute_centered_positions
 from normalize import zscore_normalize
 
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
 
 def process_single_bvh(bvh_path: str, output_dir: str) -> Dict[str, np.ndarray]:
     """
     Process a single BVH file through the pipeline up to normalization.
     Returns the normalized pose features and metadata.
     """
-    print(f"Processing: {bvh_path}")
+    logger.info(f"Processing: {bvh_path}")
     
     # Step 1: Parse BVH and compute FK
+    logger.debug(f"Parsing BVH file: {bvh_path}")
     hierarchy, channels_order, motion_data, num_frames, frame_time = parse_bvh(bvh_path)
     root_name = next(k for k, v in hierarchy.items() if v['parent'] is None)
     channel_start = compute_channel_starts(hierarchy, channels_order, root_name)
+    logger.debug(f"Parsed {num_frames} frames, frame time: {frame_time:.6f}s")
     
     # Compute positions and rotations for all frames
     all_positions = {}
     all_rotations = {}
-    for f in range(num_frames):
+    logger.debug("Computing forward kinematics for all frames...")
+    for f in tqdm(range(num_frames), desc="FK computation", leave=False, disable=num_frames < 100):
         all_positions[f], all_rotations[f] = forward_kinematics(
             hierarchy, channels_order, motion_data, channel_start, root_name, f
         )
@@ -85,8 +98,9 @@ def process_single_bvh(bvh_path: str, output_dir: str) -> Dict[str, np.ndarray]:
     num_rot_joints = len(rot_joint_indices)
     
     # Compute 6D continuous rotations for rotating joints
+    logger.debug(f"Computing 6D rotations for {num_rot_joints} rotating joints...")
     rot_6d = np.zeros((num_frames, num_rot_joints * 6))
-    for f in range(num_frames):
+    for f in tqdm(range(num_frames), desc="6D rotations", leave=False, disable=num_frames < 100):
         for ri, j_idx in enumerate(rot_joint_indices):
             mat = local_rots[f, j_idx]
             six_d = rotation_to_6d(mat)
@@ -137,10 +151,12 @@ def compute_aggregate_normalization(all_features: List[np.ndarray]) -> Tuple[np.
     """
     Compute mean and std across all sequences for proper normalization.
     """
-    print("Computing aggregate normalization statistics...")
+    logger.info("Computing aggregate normalization statistics...")
     
     # Concatenate all features
+    logger.debug(f"Concatenating {len(all_features)} feature arrays...")
     all_features_concat = np.vstack(all_features)
+    logger.debug(f"Total features shape: {all_features_concat.shape}")
     
     # Compute mean and std across all frames and dimensions
     flat_features = all_features_concat.reshape(-1)
@@ -156,7 +172,7 @@ def compute_aggregate_normalization(all_features: List[np.ndarray]) -> Tuple[np.
     eps = 1e-8
     std[std < eps] = eps
     
-    print(f"Aggregate stats: mean={overall_mean:.6f}, std={overall_std:.6f}")
+    logger.info(f"Aggregate stats: mean={overall_mean:.6f}, std={overall_std:.6f}")
     return mean, std
 
 
@@ -181,51 +197,55 @@ def process_bvh_directory(bvh_dir: str, output_dir: str,
     subdirs = [d for d in bvh_dir.iterdir() if d.is_dir() and len(d.name) == 1 and d.name.isalpha()]
     
     if subdirs:
-        print(f"Found alphabetical subdirectories: {[d.name for d in subdirs]}")
+        logger.info(f"Found alphabetical subdirectories: {[d.name for d in subdirs]}")
         for subdir in sorted(subdirs):
             subdir_bvh_files = list(subdir.glob("*.bvh"))
             bvh_files.extend(subdir_bvh_files)
-            print(f"  {subdir.name}/: {len(subdir_bvh_files)} BVH files")
+            logger.debug(f"  {subdir.name}/: {len(subdir_bvh_files)} BVH files")
     
     if not bvh_files:
-        print(f"No BVH files found in {bvh_dir} or its subdirectories")
+        logger.error(f"No BVH files found in {bvh_dir} or its subdirectories")
         return
     
-    print(f"Found {len(bvh_files)} BVH files total to process")
+    logger.info(f"Found {len(bvh_files)} BVH files total to process")
     
     # Process each BVH file
     all_processed_data = []
     all_features = []
     
-    for i, bvh_file in enumerate(bvh_files):
+    logger.info("Starting batch processing...")
+    for bvh_file in tqdm(bvh_files, desc="Processing BVH files"):
         try:
-            print(f"\n[{i+1}/{len(bvh_files)}] Processing {bvh_file.name}")
+            logger.debug(f"Processing {bvh_file.name}")
             processed_data = process_single_bvh(str(bvh_file), str(output_dir))
             all_processed_data.append(processed_data)
             all_features.append(processed_data['d_pose_centered'])
-            print(f"✓ Successfully processed {bvh_file.name}")
+            logger.debug(f"Successfully processed {bvh_file.name}")
         except Exception as e:
-            print(f"✗ Error processing {bvh_file.name}: {str(e)}")
+            logger.error(f"Error processing {bvh_file.name}: {str(e)}", exc_info=True)
             continue
     
     if not all_processed_data:
-        print("No files were successfully processed!")
+        logger.error("No files were successfully processed!")
         return
     
-    print(f"\nSuccessfully processed {len(all_processed_data)} files")
+    logger.info(f"Successfully processed {len(all_processed_data)} files")
     
     # Compute aggregate normalization if requested
     if normalize_aggregate and len(all_features) > 1:
         mean, std = compute_aggregate_normalization(all_features)
     else:
         # Use per-sequence normalization (fallback)
-        print("Using per-sequence normalization")
+        logger.info("Using per-sequence normalization")
         mean, std = None, None
     
     # Apply normalization and save results
+    logger.info("Applying normalization and saving results...")
     normalized_features_list = []
     
-    for i, (processed_data, features) in enumerate(zip(all_processed_data, all_features)):
+    for processed_data, features in tqdm(zip(all_processed_data, all_features), 
+                                          desc="Normalizing & saving", 
+                                          total=len(all_processed_data)):
         # Apply normalization
         normalized_features, computed_mean, computed_std = zscore_normalize(features, mean, std)
         normalized_features_list.append(normalized_features)
@@ -258,7 +278,7 @@ def process_bvh_directory(bvh_dir: str, output_dir: str,
                  right_foot_idx=processed_data['right_foot_idx'],
                  bvh_path=processed_data['bvh_path'])
         
-        print(f"Saved normalized features: {output_file}")
+        logger.debug(f"Saved normalized features: {output_file}")
     
     # Save batch summary
     batch_summary_file = output_dir / "batch_summary.npz"
@@ -270,6 +290,7 @@ def process_bvh_directory(bvh_dir: str, output_dir: str,
     sequence_lengths = [feat.shape[0] for feat in normalized_features_list]
     sequence_starts = np.cumsum([0] + sequence_lengths[:-1])
     
+    logger.info("Saving batch summary...")
     np.savez(batch_summary_file,
              all_normalized_features=all_normalized_features,
              sequence_lengths=np.array(sequence_lengths),
@@ -281,12 +302,12 @@ def process_bvh_directory(bvh_dir: str, output_dir: str,
              bvh_files=[str(Path(data['bvh_path']).name) for data in all_processed_data],
              bvh_paths=[str(data['bvh_path']) for data in all_processed_data])
     
-    print(f"\n✓ Batch processing complete!")
-    print(f"✓ Processed {len(all_processed_data)} BVH files")
-    print(f"✓ Total frames: {all_normalized_features.shape[0]}")
-    print(f"✓ Feature dimension: {all_normalized_features.shape[1]}")
-    print(f"✓ Saved batch summary: {batch_summary_file}")
-    print(f"\nReady for encoder training with normalized pose features!")
+    logger.info("Batch processing complete!")
+    logger.info(f"Processed {len(all_processed_data)} BVH files")
+    logger.info(f"Total frames: {all_normalized_features.shape[0]}")
+    logger.info(f"Feature dimension: {all_normalized_features.shape[1]}")
+    logger.info(f"Saved batch summary: {batch_summary_file}")
+    logger.info("Ready for encoder training with normalized pose features!")
 
 
 def main():
@@ -315,29 +336,64 @@ def main():
         action="store_true",
         help="Disable aggregate normalization (use per-sequence normalization)"
     )
+    parser.add_argument(
+        "--log_level",
+        type=str,
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Set the logging level (default: INFO)"
+    )
+    parser.add_argument(
+        "--log_file",
+        type=str,
+        default=None,
+        help="Optional log file path (logs to console if not specified)"
+    )
     
     args = parser.parse_args()
+    
+    # Configure logging level
+    log_level = getattr(logging, args.log_level.upper())
+    
+    # Update root logger level
+    root_logger = logging.getLogger()
+    root_logger.setLevel(log_level)
+    
+    # Update console handler if it exists
+    for handler in root_logger.handlers:
+        handler.setLevel(log_level)
+    
+    # Add file handler if log file is specified
+    if args.log_file:
+        file_handler = logging.FileHandler(args.log_file)
+        file_handler.setLevel(log_level)
+        file_handler.setFormatter(logging.Formatter(
+            '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        ))
+        root_logger.addHandler(file_handler)
+        logger.info(f"Logging to file: {args.log_file}")
     
     # Handle normalization flag
     normalize_aggregate = args.normalize_aggregate and not args.no_aggregate
     
     # Validate input directory
     if not os.path.exists(args.bvh_dir):
-        print(f"Error: BVH directory {args.bvh_dir} does not exist")
+        logger.error(f"BVH directory {args.bvh_dir} does not exist")
         sys.exit(1)
     
-    print("=" * 60)
-    print("BVH Batch Processing Pipeline")
-    print("=" * 60)
-    print(f"Input directory: {args.bvh_dir}")
-    print(f"Output directory: {args.output_dir}")
-    print(f"Aggregate normalization: {normalize_aggregate}")
-    print("=" * 60)
+    logger.info("=" * 60)
+    logger.info("BVH Batch Processing Pipeline")
+    logger.info("=" * 60)
+    logger.info(f"Input directory: {args.bvh_dir}")
+    logger.info(f"Output directory: {args.output_dir}")
+    logger.info(f"Aggregate normalization: {normalize_aggregate}")
+    logger.info("=" * 60)
     
     try:
         process_bvh_directory(args.bvh_dir, args.output_dir, normalize_aggregate)
     except Exception as e:
-        print(f"Error during batch processing: {str(e)}")
+        logger.exception(f"Error during batch processing: {str(e)}")
         sys.exit(1)
 
 

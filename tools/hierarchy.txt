@@ -1,0 +1,318 @@
+HIERARCHY
+ROOT Hips
+{
+ OFFSET 0.000000 0.000000 0.000000
+ CHANNELS 6 Xposition Yposition Zposition Yrotation Xrotation Zrotation
+ JOINT Chest
+ { 
+  OFFSET 0.000000 9.630565 -1.070063
+  CHANNELS 3 Yrotation Xrotation Zrotation
+  JOINT Chest2
+  {
+   OFFSET 0.000000 10.515092 0.000000
+   CHANNELS 3 Yrotation Xrotation Zrotation
+   JOINT Chest3
+   {
+    OFFSET 0.000000 9.604626 -0.030425
+    CHANNELS 3 Yrotation Xrotation Zrotation
+    JOINT Chest4
+    {
+     OFFSET 0.000000 9.593896 -0.030455
+     CHANNELS 3 Yrotation Xrotation Zrotation
+     JOINT Neck
+     {
+      OFFSET 0.000000 13.488791 0.000000
+      CHANNELS 3 Yrotation Xrotation Zrotation
+      JOINT Head
+      {
+       OFFSET 0.000000 10.704499 -0.075716
+       CHANNELS 3 Yrotation Xrotation Zrotation
+       End Site
+       {
+        OFFSET 0.000000 21.416259 -0.029166
+       }
+      }
+     }
+     JOINT RightCollar
+     {
+      OFFSET -3.054452 7.579305 0.000000
+      CHANNELS 3 Yrotation Xrotation Zrotation
+      JOINT RightShoulder
+      {
+       OFFSET -14.776674 0.000000 0.000000
+       CHANNELS 3 Yrotation Xrotation Zrotation
+       JOINT RightElbow
+       {
+        OFFSET -30.982767 0.000000 0.000000
+        CHANNELS 3 Yrotation Xrotation Zrotation
+        JOINT RightWrist
+        {
+         OFFSET -25.330466 0.000000 0.000000
+         CHANNELS 3 Yrotation Xrotation Zrotation
+         JOINT RightFinger0
+         {
+          OFFSET -2.833226 0.000000 2.791865
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT RightFinger01
+          {
+           OFFSET -3.663730 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT RightFinger02
+           {
+            OFFSET -3.215815 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET -3.215815 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT RightFinger1
+         {
+          OFFSET -9.466533 0.000000 1.251169
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT RightFinger11
+          {
+           OFFSET -4.280860 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT RightFinger12
+           {
+            OFFSET -2.336894 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET -2.099069 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT RightFinger2
+         {
+          OFFSET -9.482001 0.000000 0.000000
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT RightFinger21
+          {
+           OFFSET -4.684129 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT RightFinger22
+           {
+            OFFSET -2.771185 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET -2.202471 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT RightFinger3
+         {
+          OFFSET -9.119393 0.000000 -1.261509
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT RightFinger31
+          {
+           OFFSET -4.446304 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT RightFinger32
+           {
+            OFFSET -2.636761 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET -2.223152 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT RightFinger4
+         {
+          OFFSET -8.375151 0.000000 -2.254173
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT RightFinger41
+          {
+           OFFSET -3.712147 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT RightFinger42
+           {
+            OFFSET -2.016347 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET -2.140430 0.000000 0.000000
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+     JOINT LeftCollar
+     {
+      OFFSET 3.054452 7.579305 0.000000
+      CHANNELS 3 Yrotation Xrotation Zrotation
+      JOINT LeftShoulder
+      {
+       OFFSET 14.776674 0.000000 0.000000
+       CHANNELS 3 Yrotation Xrotation Zrotation
+       JOINT LeftElbow
+       {
+        OFFSET 30.982767 0.000000 0.000000
+        CHANNELS 3 Yrotation Xrotation Zrotation
+        JOINT LeftWrist
+        {
+         OFFSET 25.330466 0.000000 0.000000
+         CHANNELS 3 Yrotation Xrotation Zrotation
+         JOINT LeftFinger0
+         {
+          OFFSET 2.833226 0.000000 2.791865
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT LeftFinger01
+          {
+           OFFSET 3.663730 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT LeftFinger02
+           {
+            OFFSET 3.215815 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET 3.215815 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT LeftFinger1
+         {
+          OFFSET 9.466533 0.000000 1.251169
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT LeftFinger11
+          {
+           OFFSET 4.280860 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT LeftFinger12
+           {
+            OFFSET 2.336894 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET 2.099069 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT LeftFinger2
+         {
+          OFFSET 9.482001 0.000000 0.000000
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT LeftFinger21
+          {
+           OFFSET 4.684129 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT LeftFinger22
+           {
+            OFFSET 2.771185 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET 2.202471 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT LeftFinger3
+         {
+          OFFSET 9.119393 0.000000 -1.261509
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT LeftFinger31
+          {
+           OFFSET 4.446304 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT LeftFinger32
+           {
+            OFFSET 2.636761 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET 2.223152 0.000000 0.000000
+            }
+           }
+          }
+         }
+         JOINT LeftFinger4
+         {
+          OFFSET 8.375151 0.000000 -2.254173
+          CHANNELS 3 Yrotation Xrotation Zrotation
+          JOINT LeftFinger41
+          {
+           OFFSET 3.712147 0.000000 0.000000
+           CHANNELS 3 Yrotation Xrotation Zrotation
+           JOINT LeftFinger42
+           {
+            OFFSET 2.016347 0.000000 0.000000
+            CHANNELS 3 Yrotation Xrotation Zrotation
+            End Site
+            {
+             OFFSET 2.140430 0.000000 0.000000
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+ JOINT RightHip
+ {
+  OFFSET -8.040601 0.075541 -0.008393
+  CHANNELS 3 Yrotation Xrotation Zrotation
+  JOINT RightKnee
+  {
+   OFFSET 0.000000 -40.488015 -0.007192
+   CHANNELS 3 Yrotation Xrotation Zrotation
+   JOINT RightAnkle
+   {
+    OFFSET 0.000000 -39.536317 -0.012122
+    CHANNELS 3 Yrotation Xrotation Zrotation
+    JOINT RightToe
+    {
+     OFFSET 0.000000 -7.815405 17.988983
+     CHANNELS 3 Yrotation Xrotation Zrotation
+     End Site
+     {
+      OFFSET 0.000000 -2.689051 7.496003
+     }
+    }
+   }
+  }
+ }
+ JOINT LeftHip
+ {
+  OFFSET 8.040601 0.073397 -0.008155
+  CHANNELS 3 Yrotation Xrotation Zrotation
+  JOINT LeftKnee
+  {
+   OFFSET 0.000000 -40.488015 -0.007192
+   CHANNELS 3 Yrotation Xrotation Zrotation
+   JOINT LeftAnkle
+   {
+    OFFSET 0.000000 -39.536317 -0.012122
+    CHANNELS 3 Yrotation Xrotation Zrotation
+    JOINT LeftToe
+    {
+     OFFSET 0.000000 -7.815405 17.988983
+     CHANNELS 3 Yrotation Xrotation Zrotation
+     End Site
+     {
+      OFFSET 0.000000 -2.689051 7.496003
+     }
+    }
+   }
+  }
+ }
+}
