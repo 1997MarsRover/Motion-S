@@ -1,8 +1,8 @@
-# Motion Tokenizer Documentation
+# Motion-S Tokenizer Documentation
 
 ## Overview
 
-The Motion Tokenizer is an encoder-decoder architecture designed to learn continuous latent representations of sign language motion sequences. It converts high-dimensional motion features extracted from BVH files into compressed, downsampled latent codes that can be used for downstream tasks like text-to-motion generation.
+The Motion-S Tokenizer is an encoder-decoder architecture designed to learn continuous latent representations of sign language motion sequences. It converts high-dimensional motion features extracted from BVH files into compressed, downsampled latent codes that can be used for downstream tasks like text-to-motion generation.
 
 The tokenizer follows a two-stage approach inspired by the MoMask paper:
 1. **Stage 1: Continuous Tokenization** - Train an encoder-decoder pair to learn good latent representations (this implementation)
@@ -53,7 +53,7 @@ tokenizer/
 Process BVH files through the complete pipeline:
 
 ```bash
-python tokenizer/main.py \
+uv run tokenizer/main.py \
     --bvh_dir /path/to/bvh/files \
     --output_dir /path/to/output \
     --normalize_aggregate
