@@ -17,10 +17,20 @@ import json
 from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
+from mpl_toolkits.mplot3d import Axes3D
 import logging
 from sklearn.decomposition import PCA
 
 from encoder import MotionEncoder, MotionDecoder
+
+# Import pymotion for skeleton reconstruction
+try:
+    from pymotion.rotations import ortho6d
+    from pymotion.ops import skeleton
+    from pymotion.io.bvh import BVH
+    PYMOTION_AVAILABLE = True
+except ImportError:
+    PYMOTION_AVAILABLE = False
 
 
 def setup_logging(log_level=logging.INFO):
@@ -111,34 +121,92 @@ def load_test_sequences(batch_summary_path, num_samples=5, random_seed=42, logge
         logger: Logger instance
     
     Returns:
-        list of (sequence, length) tuples
+        list of (sequence, length, seq_idx, info) tuples
     """
     if logger:
         logger.info(f"Loading test sequences from {batch_summary_path}")
     
-    data = np.load(batch_summary_path)
-    all_features = data['all_normalized_features']
-    sequence_lengths = data['sequence_lengths']
-    sequence_starts = data['sequence_starts']
+    data = np.load(batch_summary_path, allow_pickle=True)
     
-    # Sample random sequences
-    np.random.seed(random_seed)
-    num_sequences = len(sequence_lengths)
-    sample_indices = np.random.choice(num_sequences, size=min(num_samples, num_sequences), replace=False)
-    
-    sequences = []
-    for idx in sample_indices:
-        start_idx = sequence_starts[idx]
-        length = sequence_lengths[idx]
-        end_idx = start_idx + length
+    # Check if it's the new batch summary format or old format
+    if 'all_normalized_features' in data:
+        # Old format: already processed
+        all_features = data['all_normalized_features']
+        sequence_lengths = data['sequence_lengths']
+        sequence_starts = data['sequence_starts']
         
-        sequence = all_features[start_idx:end_idx]
-        sequences.append((sequence, length, idx))
+        # Sample random sequences
+        np.random.seed(random_seed)
+        num_sequences = len(sequence_lengths)
+        sample_indices = np.random.choice(num_sequences, size=min(num_samples, num_sequences), replace=False)
+        
+        sequences = []
+        for idx in sample_indices:
+            start_idx = sequence_starts[idx]
+            length = sequence_lengths[idx]
+            end_idx = start_idx + length
+            
+            sequence = all_features[start_idx:end_idx]
+            sequences.append((sequence, length, idx, None))  # No info for old format
+        
+        if logger:
+            logger.info("Loaded preprocessed data (old format)")
+            logger.info(f"Loaded {len(sequences)} test sequences")
+            for i, (seq, length, idx, _) in enumerate(sequences):
+                logger.info(f"  Sample {i+1}: Sequence #{idx}, Length={length}, Shape={seq.shape}")
+        
+    elif 'd_pose' in data:
+        # New batch summary format: need to process
+        if logger:
+            logger.info("Detected batch summary format - processing...")
+        
+        d_poses = data['d_pose']  # Object array of (N_i, D) arrays
+        joint_names_list = data['joint_names']  # Object array of joint name arrays
+        info_list = data['info']  # Object array of info dictionaries
+        
+        num_sequences = len(d_poses)
+        
+        # Sample random sequences
+        np.random.seed(random_seed)
+        sample_indices = np.random.choice(num_sequences, size=min(num_samples, num_sequences), replace=False)
+        
+        sequences = []
+        for idx in sample_indices:
+            d_pose = d_poses[idx]  # (N, D)
+            joint_names = joint_names_list[idx]
+            info = info_list[idx]
+            
+            # Extract info if it's a numpy array (object array)
+            if isinstance(info, np.ndarray) and info.dtype == object:
+                info = info.item()
+            elif not isinstance(info, dict):
+                if hasattr(info, 'item'):
+                    info = info.item()
+                else:
+                    info = {}
+            
+            # Normalize features (same as in train_tokenizer.py)
+            # Compute mean and std for this sequence
+            feature_mean = np.mean(d_pose, axis=0, keepdims=True)
+            feature_std = np.std(d_pose, axis=0, keepdims=True)
+            feature_std = np.where(feature_std < 1e-8, 1.0, feature_std)
+            
+            normalized_sequence = (d_pose - feature_mean) / feature_std
+            length = normalized_sequence.shape[0]
+            
+            # Store: (normalized_seq, unnormalized_d_pose, length, idx, info, mean, std)
+            sequences.append((normalized_sequence, d_pose, length, idx, info, feature_mean, feature_std))
+        
+        if logger:
+            logger.info(f"Loaded {len(sequences)} test sequences from batch summary")
+            for i, (seq, d_pose, length, idx, info, mean, std) in enumerate(sequences):
+                logger.info(f"  Sample {i+1}: Sequence #{idx}, Length={length}, Shape={seq.shape}")
+                if info and isinstance(info, dict):
+                    logger.info(f"    Feature dim: {info.get('total_dim', 'N/A')}, "
+                              f"Joints: {info.get('num_joints', 'N/A')}")
     
-    if logger:
-        logger.info(f"Loaded {len(sequences)} test sequences")
-        for i, (seq, length, idx) in enumerate(sequences):
-            logger.info(f"  Sample {i+1}: Sequence #{idx}, Length={length}, Shape={seq.shape}")
+    else:
+        raise ValueError("Unknown data format. Expected 'all_normalized_features' or 'd_pose' key.")
     
     return sequences
 
@@ -218,6 +286,107 @@ def reconstruct_sequence(encoder, decoder, sequence, device, downsampling_ratio=
                     f"({temporal_cr:.1f}× temporal, {compression_ratio:.2f}× overall)")
     
     return original_np, reconstructed_np, latent_np, compression_ratio, original_length
+
+
+def reconstruct_positions_from_dpose(d_pose, info, bvh_path=None):
+    """
+    Reconstruct positions from d_pose features using the original BVH hierarchy.
+    This is the same function from vizualizer_v2.py
+    
+    Args:
+        d_pose: (N, D) array of d_pose features
+        info: Dictionary with feature info (rot_6d_range, rotating_joint_indices, etc.)
+        bvh_path: Optional path to BVH file. If None, will try to find it.
+    
+    Returns:
+        global_positions: (N, J, 3) array of joint positions
+        joint_hierarchy: Dictionary mapping joint index to parent index
+        joint_names: List of joint names
+    """
+    if not PYMOTION_AVAILABLE:
+        raise ImportError("pymotion is required for position reconstruction")
+    
+    # Try to find BVH file if not provided
+    if bvh_path is None:
+        # Check common locations
+        possible_paths = [
+            "/home/anthony_signvrse/KaggleXsignvrse/motion-s/War.bvh",
+            "/home/anthony_signvrse/KaggleXsignvrse/motion-s/A lot.bvh",
+        ]
+        for path in possible_paths:
+            if Path(path).exists():
+                bvh_path = path
+                break
+        
+        if bvh_path is None:
+            raise FileNotFoundError("Could not find BVH file for reconstruction")
+    
+    # Load BVH to get hierarchy
+    bvh = BVH()
+    bvh.load(bvh_path)
+    _, _, parents, offsets, _, _ = bvh.get_data()
+    joint_names = bvh.data['names']
+    
+    num_frames = d_pose.shape[0]
+    num_joints = info['num_joints']
+    num_rot_joints = info['num_rotating_joints']
+    rot_joint_indices = info['rotating_joint_indices']
+    
+    # Extract 6D rotations
+    rot_range = info['rot_6d_range']
+    rot_6d_flat = d_pose[:, rot_range[0]:rot_range[1]]  # (N, num_rot_joints * 6)
+    rot_6d = rot_6d_flat.reshape(num_frames, num_rot_joints, 6)  # (N, num_rot_joints, 6)
+    
+    # Convert 6D to quaternions using pymotion's ortho6d
+    from pymotion.rotations import quat
+    
+    # Create full 6D array for all joints
+    all_joints_6d = np.zeros((num_frames, num_joints, 6))
+    
+    for f in range(num_frames):
+        for ri, ji in enumerate(rot_joint_indices):
+            all_joints_6d[f, ji] = rot_6d[f, ri]
+        # Set identity 6D for non-rotating joints (EndSites)
+        for ji in range(num_joints):
+            if ji not in rot_joint_indices:
+                all_joints_6d[f, ji] = [1, 0, 0, 0, 1, 0]
+    
+    # Convert 6D to quaternions
+    local_quaternions = np.zeros((num_frames, num_joints, 4))
+    
+    for f in range(num_frames):
+        frame_6d = all_joints_6d[f]  # (num_joints, 6)
+        
+        for ji in range(num_joints):
+            joint_6d = frame_6d[ji]  # (6,)
+            
+            # Reshape to (3, 2) format that ortho6d.to_matrix expects
+            joint_6d_reshaped = joint_6d.reshape(3, 2)
+            joint_6d_for_matrix = joint_6d_reshaped.reshape(1, 3, 2)
+            
+            # Use pymotion's ortho6d.to_matrix for exact conversion
+            rot_mat = ortho6d.to_matrix(joint_6d_for_matrix)[0]  # (3, 3)
+            
+            # Convert rotation matrix to quaternion
+            quat_wxyz = quat.from_matrix(rot_mat)  # (w, x, y, z)
+            local_quaternions[f, ji] = quat_wxyz
+    
+    # Forward kinematics
+    root_positions = np.zeros((num_frames, 3))  # Centered motion (root at origin)
+    global_positions, _ = skeleton.fk(
+        local_quaternions, root_positions, offsets, parents
+    )
+    
+    # Build joint hierarchy dictionary for visualization
+    joint_hierarchy = {}
+    for ji in range(num_joints):
+        parent_idx = parents[ji]
+        if parent_idx >= 0:  # Has a parent
+            joint_hierarchy[ji] = int(parent_idx)
+        else:  # Root joint
+            joint_hierarchy[ji] = None
+    
+    return global_positions, joint_hierarchy, joint_names
 
 
 def compute_metrics(original, reconstructed, original_length=None):
@@ -428,10 +597,21 @@ def test_tokenizer(
     num_samples=5,
     random_seed=42,
     device='cuda' if torch.cuda.is_available() else 'cpu',
-    log_level=logging.INFO
+    log_level=logging.INFO,
+    bvh_path=None
 ):
     """
     Test the trained tokenizer on sample sequences.
+    
+    Args:
+        batch_summary_path: Path to batch_summary.npz
+        model_dir: Directory containing trained models
+        output_dir: Directory to save test results
+        num_samples: Number of sequences to test
+        random_seed: Random seed for sampling
+        device: Device to run on
+        log_level: Logging level
+        bvh_path: Optional path to BVH file for skeleton reconstruction
     """
     logger = setup_logging(log_level)
     
@@ -441,6 +621,12 @@ def test_tokenizer(
     logger.info(f"Device: {device}")
     logger.info(f"Model directory: {model_dir}")
     logger.info(f"Output directory: {output_dir}")
+    logger.info(f"PyTorch version: {torch.__version__}")
+    logger.info(f"CUDA available: {torch.cuda.is_available()}")
+    if PYMOTION_AVAILABLE:
+        logger.info("pymotion available: Yes (skeleton reconstruction enabled)")
+    else:
+        logger.info("pymotion available: No (skeleton reconstruction disabled)")
     
     # Create output directory
     output_dir = Path(output_dir)
@@ -460,10 +646,19 @@ def test_tokenizer(
     
     all_metrics = []
     
-    for i, (sequence, length, seq_idx) in enumerate(test_sequences):
+    for i, seq_data in enumerate(test_sequences):
+        # Handle both old and new formats
+        if len(seq_data) == 4:  # Old format: (sequence, length, seq_idx, None)
+            sequence, length, seq_idx, info = seq_data
+            d_pose_unnorm = None
+            feature_mean = None
+            feature_std = None
+        else:  # New format: (normalized_seq, d_pose_unnorm, length, idx, info, mean, std)
+            sequence, d_pose_unnorm, length, seq_idx, info, feature_mean, feature_std = seq_data
+        
         logger.info(f"\nProcessing Sample {i+1}/{len(test_sequences)} (Sequence #{seq_idx})...")
         
-        # Reconstruct
+        # Reconstruct features
         original, reconstructed, latent, compression_ratio, original_length = reconstruct_sequence(
             encoder, decoder, sequence, device, downsampling_ratio
         )
@@ -479,11 +674,80 @@ def test_tokenizer(
         logger.info(f"  R² Score: {metrics['r2_score']:.6f}")
         logger.info(f"  Avg Correlation: {metrics['avg_correlation']:.6f}")
         
-        # Plot
+        # Plot feature reconstruction
         plot_path = output_dir / f"reconstruction_sample_{i+1}_seq_{seq_idx}.png"
         plot_reconstruction(original, reconstructed, metrics, latent, i+1, 
                           original_length, plot_path)
         logger.info(f"  Plot saved: {plot_path}")
+        
+        # If we have info and pymotion is available, reconstruct skeleton
+        if info and PYMOTION_AVAILABLE and d_pose_unnorm is not None:
+            try:
+                logger.info("  Reconstructing skeleton from features...")
+                
+                # Use the unnormalized d_pose for skeleton reconstruction
+                # Try to find BVH file if not provided
+                bvh_file = bvh_path
+                if bvh_file is None:
+                    possible_paths = [
+                        "/home/anthony_signvrse/KaggleXsignvrse/motion-s/War.bvh",
+                        "/home/anthony_signvrse/KaggleXsignvrse/motion-s/A lot.bvh",
+                    ]
+                    for path in possible_paths:
+                        if Path(path).exists():
+                            bvh_file = path
+                            break
+                
+                if bvh_file and Path(bvh_file).exists():
+                    # Reconstruct positions from unnormalized d_pose
+                    positions, joint_hierarchy, joint_names_skel = reconstruct_positions_from_dpose(
+                        d_pose_unnorm, info, bvh_file
+                    )
+                    
+                    logger.info(f"  Skeleton reconstructed: {positions.shape}")
+                    logger.info(f"  Joints: {len(joint_names_skel)}")
+                    
+                    # Visualize skeleton for first frame
+                    frame_idx = 4
+                    frame_positions = positions[frame_idx]
+                    
+                    # Create 3D skeleton plot
+                    fig = plt.figure(figsize=(12, 10))
+                    ax = fig.add_subplot(111, projection='3d')
+                    
+                    # Calculate figure limits
+                    last_joint_pos = frame_positions[-1]
+                    lim_min = np.abs(np.min(last_joint_pos))
+                    lim_max = np.abs(np.max(last_joint_pos))
+                    figure_limit = lim_min if lim_min > lim_max else lim_max
+                    
+                    # Draw skeleton
+                    ax.set_axis_off()
+                    ax.set_xlim(-0.6*figure_limit, 0.6*figure_limit)
+                    ax.set_ylim(-0.6*figure_limit, 0.6*figure_limit)
+                    ax.set_zlim(-0.2*figure_limit, 1.*figure_limit)
+                    
+                    for child_idx in range(len(joint_names_skel)):
+                        parent_idx = joint_hierarchy[child_idx]
+                        if parent_idx is not None and parent_idx >= 0:
+                            ax.plot(xs=[frame_positions[parent_idx, 0], frame_positions[child_idx, 0]],
+                                   zs=[frame_positions[parent_idx, 1], frame_positions[child_idx, 1]],
+                                   ys=[frame_positions[parent_idx, 2], frame_positions[child_idx, 2]], 
+                                   c='blue', lw=2.5, alpha=0.8)
+                    
+                    ax.set_title(f'Reconstructed Skeleton - Sample {i+1}, Frame {frame_idx}')
+                    
+                    skeleton_path = output_dir / f"skeleton_sample_{i+1}_seq_{seq_idx}.png"
+                    plt.savefig(skeleton_path, dpi=100, bbox_inches='tight')
+                    plt.close()
+                    logger.info(f"  Skeleton plot saved: {skeleton_path}")
+                else:
+                    logger.info("  BVH file not found - skipping skeleton reconstruction")
+                    
+            except Exception as e:
+                logger.warning(f"  Failed to reconstruct skeleton: {e}")
+                import traceback
+                logger.debug(traceback.format_exc())
     
     # Aggregate metrics
     logger.info("\n" + "=" * 60)
@@ -559,6 +823,12 @@ def main():
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging level (default: INFO)"
     )
+    parser.add_argument(
+        "--bvh_path",
+        type=str,
+        default=None,
+        help="Optional path to BVH file for skeleton reconstruction"
+    )
     
     args = parser.parse_args()
     
@@ -581,7 +851,8 @@ def main():
             output_dir=args.output_dir,
             num_samples=args.num_samples,
             random_seed=args.random_seed,
-            log_level=log_level
+            log_level=log_level,
+            bvh_path=args.bvh_path
         )
     except Exception as e:
         print(f"Error during testing: {str(e)}")

@@ -193,10 +193,64 @@ def train_tokenizer(
     # Load data
     logger.info(f"Loading data from {batch_summary_path}...")
     try:
-        data = np.load(batch_summary_path)
-        all_features = data['all_normalized_features']  # (total_frames, D_POSE)
-        sequence_lengths = data['sequence_lengths']
-        sequence_starts = data['sequence_starts']
+        data = np.load(batch_summary_path, allow_pickle=True)
+        
+        # Check if it's the new batch summary format or old format
+        if 'all_normalized_features' in data:
+            # Old format: already processed
+            all_features = data['all_normalized_features']  # (total_frames, D_POSE)
+            sequence_lengths = data['sequence_lengths']
+            sequence_starts = data['sequence_starts']
+            logger.info("Loaded preprocessed data (old format)")
+        elif 'd_pose' in data:
+            # New batch summary format: need to process
+            logger.info("Detected batch summary format - processing...")
+            d_poses = data['d_pose']  # Object array of (N_i, D) arrays
+            num_sequences = len(d_poses)
+            
+            logger.info(f"Found {num_sequences} sequences")
+            
+            # Check feature dimensions are consistent
+            first_dim = d_poses[0].shape[1]
+            for i, d_pose in enumerate(d_poses):
+                if d_pose.shape[1] != first_dim:
+                    logger.warning(f"Sequence {i} has different feature dim: {d_pose.shape[1]} vs {first_dim}")
+            
+            # Concatenate all sequences
+            all_features_list = []
+            sequence_lengths = []
+            sequence_starts = []
+            current_start = 0
+            
+            for i, d_pose in enumerate(d_poses):
+                num_frames = d_pose.shape[0]
+                all_features_list.append(d_pose)
+                sequence_lengths.append(num_frames)
+                sequence_starts.append(current_start)
+                current_start += num_frames
+            
+            # Concatenate into single array
+            all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, D_POSE)
+            sequence_lengths = np.array(sequence_lengths, dtype=np.int64)
+            sequence_starts = np.array(sequence_starts, dtype=np.int64)
+            
+            logger.info(f"Concatenated {num_sequences} sequences into {all_features.shape[0]} total frames")
+            
+            # Normalize features (zero mean, unit variance per feature dimension)
+            logger.info("Normalizing features...")
+            feature_mean = np.mean(all_features, axis=0, keepdims=True)  # (1, D_POSE)
+            feature_std = np.std(all_features, axis=0, keepdims=True)  # (1, D_POSE)
+            feature_std = np.where(feature_std < 1e-8, 1.0, feature_std)  # Avoid division by zero
+            
+            all_features = (all_features - feature_mean) / feature_std
+            
+            logger.info("Features normalized (zero mean, unit variance)")
+            logger.info(f"  Feature mean range: [{feature_mean.min():.4f}, {feature_mean.max():.4f}]")
+            logger.info(f"  Feature std range: [{feature_std.min():.4f}, {feature_std.max():.4f}]")
+            
+        else:
+            raise ValueError("Unknown data format. Expected 'all_normalized_features' or 'd_pose' key.")
+        
         logger.info("Data loaded successfully")
     except Exception as e:
         logger.error(f"Failed to load data: {str(e)}")
