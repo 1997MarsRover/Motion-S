@@ -503,60 +503,60 @@ def plot_reconstruction(original, reconstructed, metrics, latent, sample_idx,
     ax3.grid(True, alpha=0.3, axis='y')
     
     # Plot 4: Latent representation heatmap
-    ax4 = fig.add_subplot(gs[2, :])
-    im = ax4.imshow(latent, aspect='auto', cmap='viridis', interpolation='nearest')
-    ax4.set_xlabel('Latent Temporal Dimension')
-    ax4.set_ylabel('Latent Feature Dimension')
-    ax4.set_title(f'Latent Representation (Shape: {latent.shape})')
-    plt.colorbar(im, ax=ax4)
+    # ax4 = fig.add_subplot(gs[2, :])
+    # im = ax4.imshow(latent, aspect='auto', cmap='viridis', interpolation='nearest')
+    # ax4.set_xlabel('Latent Temporal Dimension')
+    # ax4.set_ylabel('Latent Feature Dimension')
+    # ax4.set_title(f'Latent Representation (Shape: {latent.shape})')
+    # plt.colorbar(im, ax=ax4)
     
     # Plot 5: PCA latent trajectory
-    ax5 = fig.add_subplot(gs[3, :])
-    # Transpose latent to (n, latent_dim) for PCA: each time step is a sample
-    latent_transposed = latent.T  # (n, latent_dim)
+    # ax5 = fig.add_subplot(gs[3, :])
+    # # Transpose latent to (n, latent_dim) for PCA: each time step is a sample
+    # latent_transposed = latent.T  # (n, latent_dim)
     
-    # Only use non-padded frames for PCA
-    n_frames = min(original_length, latent_transposed.shape[0])
-    latent_for_pca = latent_transposed[:n_frames]
+    # # Only use non-padded frames for PCA
+    # n_frames = min(original_length, latent_transposed.shape[0])
+    # latent_for_pca = latent_transposed[:n_frames]
     
-    if latent_for_pca.shape[1] >= 2:
-        # Apply PCA to reduce to 2D
-        pca = PCA(n_components=2)
-        latent_2d = pca.fit_transform(latent_for_pca)
+    # if latent_for_pca.shape[1] >= 2:
+    #     # Apply PCA to reduce to 2D
+    #     pca = PCA(n_components=2)
+    #     latent_2d = pca.fit_transform(latent_for_pca)
         
-        # Create scatter plot with trajectory colored by time
-        scatter = ax5.scatter(latent_2d[:, 0], latent_2d[:, 1], 
-                             c=range(n_frames), cmap='viridis', 
-                             s=30, alpha=0.7, edgecolors='black', linewidths=0.5)
+    #     # Create scatter plot with trajectory colored by time
+    #     scatter = ax5.scatter(latent_2d[:, 0], latent_2d[:, 1], 
+    #                          c=range(n_frames), cmap='viridis', 
+    #                          s=30, alpha=0.7, edgecolors='black', linewidths=0.5)
         
-        # Draw trajectory lines
-        ax5.plot(latent_2d[:, 0], latent_2d[:, 1], 
-                'gray', alpha=0.3, linewidth=1, linestyle='--')
+    #     # Draw trajectory lines
+    #     ax5.plot(latent_2d[:, 0], latent_2d[:, 1], 
+    #             'gray', alpha=0.3, linewidth=1, linestyle='--')
         
-        # Mark start and end
-        ax5.scatter(latent_2d[0, 0], latent_2d[0, 1], 
-                   c='green', s=200, marker='o', 
-                   edgecolors='black', linewidths=2, label='Start', zorder=5)
-        ax5.scatter(latent_2d[-1, 0], latent_2d[-1, 1], 
-                   c='red', s=200, marker='s', 
-                   edgecolors='black', linewidths=2, label='End', zorder=5)
+    #     # Mark start and end
+    #     ax5.scatter(latent_2d[0, 0], latent_2d[0, 1], 
+    #                c='green', s=200, marker='o', 
+    #                edgecolors='black', linewidths=2, label='Start', zorder=5)
+    #     ax5.scatter(latent_2d[-1, 0], latent_2d[-1, 1], 
+    #                c='red', s=200, marker='s', 
+    #                edgecolors='black', linewidths=2, label='End', zorder=5)
         
-        ax5.set_xlabel(f'PC1 (explained variance: {pca.explained_variance_ratio_[0]:.2%})')
-        ax5.set_ylabel(f'PC2 (explained variance: {pca.explained_variance_ratio_[1]:.2%})')
-        ax5.set_title(f'PCA Latent Trajectory (2D projection, {n_frames} frames)')
-        ax5.legend()
-        ax5.grid(True, alpha=0.3)
-        plt.colorbar(scatter, ax=ax5, label='Frame Index')
+    #     ax5.set_xlabel(f'PC1 (explained variance: {pca.explained_variance_ratio_[0]:.2%})')
+    #     ax5.set_ylabel(f'PC2 (explained variance: {pca.explained_variance_ratio_[1]:.2%})')
+    #     ax5.set_title(f'PCA Latent Trajectory (2D projection, {n_frames} frames)')
+    #     ax5.legend()
+    #     ax5.grid(True, alpha=0.3)
+    #     plt.colorbar(scatter, ax=ax5, label='Frame Index')
         
-        # Add explained variance info to title or as text
-        total_variance = pca.explained_variance_ratio_.sum()
-        ax5.text(0.02, 0.98, f'Total explained variance: {total_variance:.2%}',
-                transform=ax5.transAxes, verticalalignment='top',
-                bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
-    else:
-        ax5.text(0.5, 0.5, 'Insufficient dimensions for PCA\n(need at least 2)', 
-                ha='center', va='center', transform=ax5.transAxes)
-        ax5.set_title('PCA Latent Trajectory (Not Available)')
+    #     # Add explained variance info to title or as text
+    #     total_variance = pca.explained_variance_ratio_.sum()
+    #     ax5.text(0.02, 0.98, f'Total explained variance: {total_variance:.2%}',
+    #             transform=ax5.transAxes, verticalalignment='top',
+    #             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
+    # else:
+    #     ax5.text(0.5, 0.5, 'Insufficient dimensions for PCA\n(need at least 2)', 
+    #             ha='center', va='center', transform=ax5.transAxes)
+    #     ax5.set_title('PCA Latent Trajectory (Not Available)')
     
     # Plot 6: Metrics text
     ax6 = fig.add_subplot(gs[4, :])
