@@ -1,0 +1,14 @@
+pymotion
+torch
+torchvision
+numpy
+scipy
+scikit-learn
+matplotlib
+tqdm
+pandas
+seaborn
+jupyter
+notebook
+ipykernel
+ipywidgets

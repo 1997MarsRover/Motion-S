@@ -25,7 +25,7 @@ import json
 import logging
 from datetime import datetime
 
-from encoder import MotionEncoder, MotionDecoder
+from tokenizer.encoder import MotionEncoder, MotionDecoder
 
 
 def setup_logging(output_dir, log_level=logging.INFO):
