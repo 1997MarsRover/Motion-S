@@ -25,8 +25,8 @@ import json
 import logging
 from datetime import datetime
 
-from tokenizer.encoder import MotionEncoder, MotionDecoder
-
+from encoder import MotionEncoder, MotionDecoder
+import wandb
 
 def setup_logging(output_dir, log_level=logging.INFO):
     """
@@ -341,6 +341,25 @@ def train_tokenizer(
     logger.info(f"Optimizer: Adam with learning_rate={learning_rate}")
     logger.info(f"Loss function: MSELoss")
     
+    # Initialize wandb
+    wandb.init(
+        project="Motion-S-Tokenizer",
+        config={
+            'D_POSE': D_POSE,
+            'latent_dim': latent_dim,
+            'downsampling_ratio': downsampling_ratio,
+            'num_layers': num_layers,
+            'hidden_dim': hidden_dim,
+            'batch_size': batch_size,
+            'num_epochs': num_epochs,
+            'learning_rate': learning_rate,
+            'num_sequences': num_sequences,
+            'total_frames': total_frames,
+            'device': device,
+        }
+    )
+    logger.info("Weights & Biases initialized for experiment tracking")
+    
     # Training loop
     logger.info("=" * 60)
     logger.info(f"Starting training for {num_epochs} epochs...")
@@ -406,6 +425,15 @@ def train_tokenizer(
                 # Update progress bar
                 pbar.set_postfix({'loss': f'{loss.item():.6f}'})
                 
+                # Log batch loss to wandb (every 10 batches to avoid too much logging)
+                if batch_idx % 10 == 0:
+                    wandb.log({
+                        'batch_loss': loss.item(),
+                        'epoch': epoch + 1,
+                        'batch': batch_idx,
+                        'global_step': epoch * len(dataloader) + batch_idx
+                    })
+                
                 # Log detailed batch info occasionally
                 if batch_idx % 50 == 0:
                     logger.debug(f"Epoch {epoch+1}, Batch {batch_idx}/{len(dataloader)}, Loss: {loss.item():.6f}")
@@ -419,17 +447,29 @@ def train_tokenizer(
         max_batch_loss = max(batch_losses)
         train_losses.append(avg_loss)
         
+        # Update best loss if needed
+        is_best = avg_loss < best_loss
+        if is_best:
+            best_loss = avg_loss
+            logger.info(f"  → New best loss: {best_loss:.6f}")
+        
+        # Log epoch metrics to wandb
+        log_dict = {
+            'epoch': epoch + 1,
+            'train_loss': avg_loss,
+            'min_batch_loss': min_batch_loss,
+            'max_batch_loss': max_batch_loss,
+            'best_loss': best_loss,
+        }
+        wandb.log(log_dict)
+        
         logger.info(f"Epoch {epoch+1}/{num_epochs} completed")
         logger.info(f"  - Average Loss: {avg_loss:.6f}")
         logger.info(f"  - Min Batch Loss: {min_batch_loss:.6f}")
         logger.info(f"  - Max Batch Loss: {max_batch_loss:.6f}")
         
         # Save checkpoint
-        if (epoch + 1) % save_interval == 0 or avg_loss < best_loss:
-            is_best = avg_loss < best_loss
-            if is_best:
-                best_loss = avg_loss
-                logger.info(f"  → New best loss: {best_loss:.6f}")
+        if (epoch + 1) % save_interval == 0 or is_best:
             
             checkpoint_path = output_dir / f"tokenizer_epoch_{epoch+1}.pth"
             try:
@@ -502,11 +542,21 @@ def train_tokenizer(
     except Exception as e:
         logger.error(f"Failed to save training losses: {str(e)}")
     
+    # Log final summary to wandb
+    improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100) if train_losses[0] > 0 else 0
+    wandb.summary.update({
+        'final_loss': train_losses[-1],
+        'best_loss': best_loss,
+        'improvement_percent': improvement_pct,
+        'total_epochs': num_epochs,
+    })
+    wandb.finish()
+    
     logger.info("=" * 60)
     logger.info("Tokenization training complete!")
     logger.info(f"Best loss: {best_loss:.6f}")
     logger.info(f"Final loss: {train_losses[-1]:.6f}")
-    logger.info(f"Improvement: {((train_losses[0] - train_losses[-1]) / train_losses[0] * 100):.2f}%")
+    logger.info(f"Improvement: {improvement_pct:.2f}%")
     logger.info(f"\nNext step: Add quantization (VQ-VAE) on top of learned latents.")
     logger.info("=" * 60)
 
