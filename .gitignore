@@ -2,6 +2,8 @@ models/*
 data/*
 motion-s/*
 .venv/*
+momask-codes/
+wandb/
 momask-codes/*
 wandb/*__pycache__/
 *.pyc
