@@ -3,4 +3,5 @@ data/*
 motion-s/*
 .venv/*
 momask-codes/*
-wandb/*
+wandb/*__pycache__/
+*.pyc
