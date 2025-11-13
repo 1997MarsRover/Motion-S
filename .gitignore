@@ -2,3 +2,5 @@ models/*
 data/*
 motion-s/*
 .venv/*
+momask-codes/*
+wandb/*
