@@ -670,6 +670,13 @@ def test_rvq_vae(
             model, sequence, device, downsampling_ratio, logger
         )
         
+        # Denormalize reconstructed features if we have mean/std (for skeleton reconstruction)
+        reconstructed_d_pose_unnorm = None
+        if feature_mean is not None and feature_std is not None:
+            # Only denormalize the original length (before padding)
+            reconstructed_normalized = reconstructed[:original_length]
+            reconstructed_d_pose_unnorm = reconstructed_normalized * feature_std + feature_mean
+        
         # Compute metrics
         metrics = compute_metrics(original, reconstructed, original_length)
         all_metrics.append(metrics)
@@ -687,10 +694,10 @@ def test_rvq_vae(
                           original_length, plot_path, num_quantizers=model.num_quantizers)
         logger.info(f"  Plot saved: {plot_path}")
         
-        # If we have info and pymotion is available, reconstruct skeleton
-        if info and PYMOTION_AVAILABLE and d_pose_unnorm is not None:
+        # If we have info and pymotion is available, reconstruct skeleton from RECONSTRUCTED d_pose
+        if info and PYMOTION_AVAILABLE and reconstructed_d_pose_unnorm is not None:
             try:
-                logger.info("  Reconstructing skeleton from features...")
+                logger.info("  Reconstructing skeleton from RECONSTRUCTED features...")
                 
                 # Try to find BVH file if not provided
                 bvh_file = bvh_path
@@ -705,9 +712,9 @@ def test_rvq_vae(
                             break
                 
                 if bvh_file and Path(bvh_file).exists():
-                    # Reconstruct positions from unnormalized d_pose
+                    # Reconstruct positions from RECONSTRUCTED unnormalized d_pose (not original)
                     positions, joint_hierarchy, joint_names_skel = reconstruct_positions_from_dpose(
-                        d_pose_unnorm, info, bvh_file
+                        reconstructed_d_pose_unnorm, info, bvh_file
                     )
                     
                     logger.info(f"  Skeleton reconstructed: {positions.shape}")

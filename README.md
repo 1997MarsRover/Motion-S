@@ -148,5 +148,7 @@ MotionDecoder(
 
 ## Quantization
 
-
+```python
+uv run quantization/train_rvq_vae.py     --batch_summary data/batch_summary.npz     --output_dir models     --num_quantizers 6     --num_embeddings 512     --batch_size 16     --num_epochs 100     --learning_rate 2e-4
+```
 

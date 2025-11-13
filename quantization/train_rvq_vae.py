@@ -23,6 +23,8 @@ import json
 import logging
 from datetime import datetime
 from functools import partial
+import gc
+import wandb
 
 # Add parent directory to path to import modules
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -226,7 +228,9 @@ def train_rvq_vae(
         batch_size=batch_size, 
         shuffle=True,
         collate_fn=collate_fn_partial,
-        num_workers=0  # Set to 0 to avoid issues with numpy arrays
+        num_workers=0,  # Set to 0 to avoid issues with numpy arrays
+        pin_memory=False,  # Disable pin_memory to reduce memory usage
+        persistent_workers=False
     )
     logger.info(f"DataLoader created with batch_size={batch_size}")
     logger.info(f"Sequences will be padded to be divisible by downsampling_ratio={downsampling_ratio}")
@@ -314,6 +318,36 @@ def train_rvq_vae(
         best_loss = checkpoint.get('best_loss', float('inf'))
         logger.info(f"Resumed from epoch {start_epoch}, best loss: {best_loss:.6f}")
     
+    # Initialize wandb
+    wandb.init(
+        project="Motion-S-RVQ-VAE",
+        config={
+            'input_dim': D_POSE,
+            'output_dim': D_POSE,
+            'latent_dim': latent_dim,
+            'downsampling_ratio': downsampling_ratio,
+            'num_layers': num_layers,
+            'hidden_dim': hidden_dim,
+            'num_quantizers': num_quantizers,
+            'num_embeddings': num_embeddings,
+            'commitment_cost': commitment_cost,
+            'decay': decay,
+            'quantization_dropout': quantization_dropout,
+            'beta': beta,
+            'batch_size': batch_size,
+            'num_epochs': num_epochs,
+            'learning_rate': learning_rate,
+            'gradient_accumulation_steps': gradient_accumulation_steps,
+            'effective_batch_size': effective_batch_size,
+            'use_mixed_precision': use_mixed_precision,
+            'mixed_precision_dtype': mixed_precision_dtype,
+            'num_sequences': num_sequences,
+            'total_frames': total_frames,
+            'device': device,
+        }
+    )
+    logger.info("Weights & Biases initialized for experiment tracking")
+    
     # Training loop
     logger.info("=" * 60)
     logger.info(f"Starting training for {num_epochs} epochs...")
@@ -342,10 +376,13 @@ def train_rvq_vae(
             B, N, D = batch_features.shape
             
             # Move to device
-            batch_features = batch_features.to(device)
+            batch_features = batch_features.to(device, non_blocking=True)
             
             # Transpose for conv1d: (B, D_POSE, N)
             x = batch_features.transpose(1, 2)  # (B, D_POSE, N)
+            
+            # Delete original batch_features to free memory
+            del batch_features
             
             try:
                 # Forward pass with mixed precision
@@ -433,8 +470,29 @@ def train_rvq_vae(
                         f"Commit Loss: {commitment_loss.item() * gradient_accumulation_steps:.6f}"
                     )
                 
+                # Log batch metrics to wandb (every 10 batches to avoid too much logging)
+                if batch_idx % 10 == 0:
+                    wandb.log({
+                        'batch_loss': total_loss.item() * gradient_accumulation_steps,
+                        'batch_recon_loss': recon_loss.item() * gradient_accumulation_steps,
+                        'batch_commit_loss': commitment_loss.item() * gradient_accumulation_steps,
+                        'epoch': epoch + 1,
+                        'batch': batch_idx,
+                        'global_step': epoch * len(dataloader) + batch_idx
+                    })
+                
+                # Memory cleanup: delete intermediate tensors
+                del reconstructed, tokens, commitment_loss, total_loss, recon_loss, x
+                
+                # Periodic cache clearing (every 10 batches)
+                if batch_idx % 10 == 0 and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                
             except Exception as e:
                 logger.error(f"Error in batch {batch_idx}: {str(e)}")
+                # Clean up on error
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 raise
         
         # Handle remaining gradients if batch count is not divisible by accumulation steps
@@ -446,6 +504,11 @@ def train_rvq_vae(
                 optimizer.step()
             optimizer.zero_grad()
         
+        # Memory cleanup after epoch: clear CUDA cache and run garbage collection
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
+        
         avg_loss = epoch_loss / num_batches
         avg_recon_loss = epoch_recon_loss / num_batches
         avg_commit_loss = epoch_commit_loss / num_batches
@@ -455,12 +518,35 @@ def train_rvq_vae(
         recon_losses.append(avg_recon_loss)
         commit_losses.append(avg_commit_loss)
         
+        # Log memory usage if CUDA is available
+        allocated = None
+        reserved = None
+        if torch.cuda.is_available():
+            allocated = torch.cuda.memory_allocated(0) / 1024**3  # GB
+            reserved = torch.cuda.memory_reserved(0) / 1024**3  # GB
+            logger.info(f"GPU Memory - Allocated: {allocated:.2f} GB, Reserved: {reserved:.2f} GB")
+        
         logger.info(f"Epoch {epoch+1}/{num_epochs} completed")
         logger.info(f"  - Average Total Loss: {avg_loss:.6f}")
         logger.info(f"  - Average Recon Loss: {avg_recon_loss:.6f}")
         logger.info(f"  - Average Commit Loss: {avg_commit_loss:.6f}")
         logger.info(f"  - Min Batch Loss: {min_batch_loss:.6f}")
         logger.info(f"  - Max Batch Loss: {max_batch_loss:.6f}")
+        
+        # Log epoch metrics to wandb
+        log_dict = {
+            'epoch': epoch + 1,
+            'train_loss': avg_loss,
+            'recon_loss': avg_recon_loss,
+            'commit_loss': avg_commit_loss,
+            'min_batch_loss': min_batch_loss,
+            'max_batch_loss': max_batch_loss,
+            'best_loss': best_loss,
+        }
+        if torch.cuda.is_available() and allocated is not None:
+            log_dict['gpu_memory_allocated_gb'] = allocated
+            log_dict['gpu_memory_reserved_gb'] = reserved
+        wandb.log(log_dict)
         
         # Save checkpoint
         if (epoch + 1) % save_interval == 0 or avg_loss < best_loss:
@@ -604,8 +690,23 @@ def train_rvq_vae(
         json.dump(training_history, f, indent=2)
     logger.info(f"Training history saved: {history_path}")
     
+    # Log final summary to wandb
+    improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100) if train_losses[0] > 0 else 0
+    wandb.summary.update({
+        'final_loss': train_losses[-1],
+        'final_recon_loss': recon_losses[-1],
+        'final_commit_loss': commit_losses[-1],
+        'best_loss': best_loss,
+        'improvement_percent': improvement_pct,
+        'total_epochs': num_epochs,
+    })
+    wandb.finish()
+    
     logger.info("=" * 60)
     logger.info("Training script completed successfully!")
+    logger.info(f"Best loss: {best_loss:.6f}")
+    logger.info(f"Final loss: {train_losses[-1]:.6f}")
+    logger.info(f"Improvement: {improvement_pct:.2f}%")
     logger.info("=" * 60)
 
 
