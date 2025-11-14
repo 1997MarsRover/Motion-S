@@ -7,9 +7,6 @@ from typing import Tuple, List, Optional
 # from torchsummary import summary  #for model summary
 
 
-
-
-
 class MotionEncoder(nn.Module):
     """
     1D Convolutional Encoder for motion sequences.
@@ -136,20 +133,31 @@ class VectorQuantizer(nn.Module):
         loss = self.commitment_cost * e_latent_loss
         
         # EMA update (only during training)
+        # EMA update (only during training)
         if self.training:
-            # Update cluster sizes and embedding averages
-            encodings = F.one_hot(encoding_indices, self.num_embeddings).float()  # (B*n, num_embeddings)
-            self.cluster_size.mul_(self.decay).add_(encodings.sum(0), alpha=1 - self.decay)
-            
-            # Update embedding averages
-            embed_sum = flat_input.t() @ encodings  # (d, num_embeddings)
-            self.embedding_avg.mul_(self.decay).add_(embed_sum, alpha=1 - self.decay)
-            
-            # Update codebook entries
-            n_clusters = self.cluster_size.sum()
-            cluster_size = (self.cluster_size + self.epsilon) / (n_clusters + self.num_embeddings * self.epsilon) * n_clusters
-            embed_normalized = self.embedding_avg / cluster_size.unsqueeze(0)
-            self.embedding.copy_(embed_normalized)
+            with torch.no_grad():  # Critical: wrap entire EMA update
+                # Update cluster sizes and embedding averages
+                encodings = F.one_hot(encoding_indices, self.num_embeddings).float()  # (B*n, num_embeddings)
+                
+                # Detach flat_input before using in EMA updates
+                flat_input_detached = flat_input.detach()
+                
+                # Update cluster size
+                self.cluster_size.mul_(self.decay).add_(encodings.sum(0), alpha=1 - self.decay)
+                
+                # Update embedding averages (using detached input)
+                embed_sum = flat_input_detached.t() @ encodings  # (d, num_embeddings)
+                self.embedding_avg.mul_(self.decay).add_(embed_sum, alpha=1 - self.decay)
+                
+                # Update codebook entries
+                n_clusters = self.cluster_size.sum()
+                cluster_size = (
+                    (self.cluster_size + self.epsilon) / 
+                    (n_clusters + self.num_embeddings * self.epsilon) * 
+                    n_clusters
+                )
+                embed_normalized = self.embedding_avg / cluster_size.unsqueeze(0)
+                self.embedding.copy_(embed_normalized)
         
         # Reshape encoding_indices back to (B, n)
         encoding_indices = encoding_indices.view(B, n)
