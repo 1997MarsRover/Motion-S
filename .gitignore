@@ -7,3 +7,5 @@ wandb/
 momask-codes/*
 wandb/*__pycache__/
 *.pyc
+datasets/eng_sentences.tsv
+
