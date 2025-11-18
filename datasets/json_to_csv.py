@@ -3,6 +3,7 @@ import pandas as pd
 import argparse
 from pathlib import Path
 from typing import List, Dict, Any
+from collections import defaultdict
 import logging
 
 # Setup logging
@@ -13,30 +14,47 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def flatten_search_results(search_results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Flatten search results into a single row representation"""
-    if not search_results:
-        return {
-            'top_sign_id': None,
-            'top_gloss': None,
-            'top_word': None,
-            'top_bvh_file': None,
-            'top_match_type': None,
-            'top_similarity_score': None,
-            'num_matches': 0
-        }
+def extract_bvh_files_by_gloss(search_results: List[Dict[str, Any]], query_glosses: List[str]) -> Dict[str, Any]:
+    """
+    Extract BVH files found for each query gloss
     
-    # Get top result
-    top_result = search_results[0]
-    return {
-        'top_sign_id': top_result.get('sign_id'),
-        'top_gloss': top_result.get('gloss'),
-        'top_word': top_result.get('word'),
-        'top_bvh_file': top_result.get('bvh_file'),
-        'top_match_type': top_result.get('match_type'),
-        'top_similarity_score': top_result.get('similarity_score'),
-        'num_matches': len(search_results)
+    Returns a dictionary with:
+    - bvh_files: comma-separated list of all BVH files found
+    - gloss_bvh_mapping: mapping of each query gloss to its BVH files
+    """
+    # Group results by query_gloss
+    gloss_to_bvh = defaultdict(list)
+    
+    for result in search_results:
+        query_gloss = result.get('query_gloss', '').upper()
+        bvh_file = result.get('bvh_file', '')
+        if bvh_file and query_gloss:
+            gloss_to_bvh[query_gloss].append(bvh_file)
+    
+    # Remove duplicates while preserving order
+    for gloss in gloss_to_bvh:
+        gloss_to_bvh[gloss] = list(dict.fromkeys(gloss_to_bvh[gloss]))
+    
+    # Create mapping string for each query gloss
+    gloss_bvh_mapping = {}
+    for gloss in query_glosses:
+        bvh_files = gloss_to_bvh.get(gloss.upper(), [])
+        gloss_bvh_mapping[f"{gloss}_bvh_files"] = ', '.join(bvh_files) if bvh_files else ''
+    
+    # Get all unique BVH files and remove the "animations/" prefix and .bvh extension
+    all_bvh_files = []
+    for bvh_list in gloss_to_bvh.values():
+        all_bvh_files.extend(bvh_list)
+    all_bvh_files = [bvh_file.replace('animations/', '').replace('.bvh', '') for bvh_file in all_bvh_files]
+    all_bvh_files = list(dict.fromkeys(all_bvh_files))
+    
+    result = {
+        'bvh_files': ', '.join(all_bvh_files),
+        'num_bvh_files': len(all_bvh_files)
     }
+    result.update(gloss_bvh_mapping)
+    
+    return result
 
 
 def extract_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -44,18 +62,17 @@ def extract_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
     return {
         'total_glosses': len(metadata.get('query_glosses', [])),
         'found_signs': metadata.get('total_results', 0),
-        'query_glosses': ', '.join(metadata.get('query_glosses', []))
+        'query_glosses': ' '.join(metadata.get('query_glosses', []))
     }
 
 
-def convert_json_to_csv(json_file: Path, output_csv: Path = None, flatten_results: bool = True):
+def convert_json_to_csv(json_file: Path, output_csv: Path = None):
     """
-    Convert JSON results file to CSV format
+    Convert JSON results file to clean CSV format
     
     Args:
         json_file: Path to input JSON file
         output_csv: Path to output CSV file (default: same name as JSON with .csv extension)
-        flatten_results: If True, flatten search results into columns. If False, keep as JSON string.
     """
     logger.info(f"Reading JSON file: {json_file}")
     
@@ -73,31 +90,38 @@ def convert_json_to_csv(json_file: Path, output_csv: Path = None, flatten_result
     rows = []
     for item in data:
         row = {
-            'sentence': item.get('sentence'),
-            'context': item.get('context'),
-            'gloss': item.get('gloss'),
+            'sentence': item.get('sentence', ''),
+            'context': item.get('context', ''),
+            'gloss': item.get('gloss', ''),
             'match_rate': item.get('match_rate', 0.0)
         }
         
         # Add metadata
+        query_glosses = []
         if 'search_metadata' in item:
             metadata_fields = extract_metadata(item['search_metadata'])
             row.update(metadata_fields)
+            query_glosses = item['search_metadata'].get('query_glosses', [])
         
-        # Handle search results
-        if 'search_results' in item:
-            if flatten_results:
-                # Flatten top result into columns
-                result_fields = flatten_search_results(item['search_results'])
-                row.update(result_fields)
-            else:
-                # Keep as JSON string
-                row['search_results'] = json.dumps(item['search_results'], ensure_ascii=False)
+        # Extract BVH files for each query gloss
+        if 'search_results' in item and query_glosses:
+            bvh_fields = extract_bvh_files_by_gloss(item['search_results'], query_glosses)
+            row.update(bvh_fields)
+        elif 'search_results' in item:
+            # Fallback if no query_glosses in metadata
+            row['bvh_files'] = ', '.join([r.get('bvh_file', '') for r in item['search_results'] if r.get('bvh_file')])
+            row['num_bvh_files'] = len([r for r in item['search_results'] if r.get('bvh_file')])
         
         rows.append(row)
     
     # Create DataFrame
     df = pd.DataFrame(rows)
+    
+    # Reorder columns: sentence, context, gloss, query_glosses, bvh_files, then others
+    preferred_order = ['sentence', 'context', 'gloss', 'query_glosses', 'bvh_files', 'num_bvh_files']
+    other_cols = [col for col in df.columns if col not in preferred_order]
+    column_order = [col for col in preferred_order if col in df.columns] + sorted(other_cols)
+    df = df[column_order]
     
     # Determine output path
     if output_csv is None:
@@ -178,8 +202,6 @@ Examples:
                         help='Input JSON file to convert')
     parser.add_argument('--output', '-o', type=str, default=None,
                         help='Output CSV file path (default: same as JSON with .csv extension)')
-    parser.add_argument('--no-flatten', action='store_true',
-                        help='Keep search_results as JSON string instead of flattening')
     parser.add_argument('--all-batches', action='store_true',
                         help='Convert all batch files for a dataset')
     parser.add_argument('--base-name', type=str, default=None,
@@ -214,7 +236,7 @@ Examples:
             return
         
         output_csv = Path(args.output) if args.output else None
-        convert_json_to_csv(json_file, output_csv, flatten_results=not args.no_flatten)
+        convert_json_to_csv(json_file, output_csv)
     
     logger.info("✅ Conversion completed!")
 
