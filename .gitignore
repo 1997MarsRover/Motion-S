@@ -10,5 +10,6 @@ wandb/*__pycache__/
 datasets/eng_sentences.tsv
 tokenizer_models/*
 quantization_models/*
+datasets/*
 
 
