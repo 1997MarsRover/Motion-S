@@ -8,4 +8,7 @@ momask-codes/*
 wandb/*__pycache__/
 *.pyc
 datasets/eng_sentences.tsv
+tokenizer_models/*
+quantization_models/*
+
 

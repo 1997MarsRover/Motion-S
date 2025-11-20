@@ -7,6 +7,7 @@ Based on MoMask paper: hierarchical quantization with V+1 layers.
 
 Usage:
     python train_rvq_vae.py --batch_summary data/batch_summary.npz --output_dir models
+    python train_rvq_vae.py --batch_summary data/processed --output_dir models
 """
 
 import os
@@ -131,56 +132,120 @@ def train_rvq_vae(
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Load data
-    logger.info(f"Loading data from {batch_summary_path}...")
+    # Load data - support both directory of .npy files and batch_summary.npz
+    batch_summary_path = Path(batch_summary_path)
+    
     try:
-        data = np.load(batch_summary_path, allow_pickle=True)
+        already_normalized = False
         
-        # Check if it's the new batch summary format or old format
-        if 'all_normalized_features' in data:
-            # Old format: already processed
-            all_features = data['all_normalized_features']  # (total_frames, D_POSE)
-            sequence_lengths = data['sequence_lengths']
-            sequence_starts = data['sequence_starts']
-            logger.info("Loaded preprocessed data (old format)")
-        elif 'd_pose' in data:
-            # New batch summary format: need to process
-            logger.info("Detected batch summary format - processing...")
-            d_poses = data['d_pose']  # Object array of (N_i, D) arrays
-            num_sequences = len(d_poses)
+        if batch_summary_path.is_dir():
+            # New format: directory of .npy files
+            logger.info(f"Loading data from directory: {batch_summary_path}...")
+            npy_files = sorted(list(batch_summary_path.glob("*.npy")))
             
-            logger.info(f"Found {num_sequences} sequences")
+            if len(npy_files) == 0:
+                raise ValueError(f"No .npy files found in {batch_summary_path}")
             
-            # Check feature dimensions are consistent
-            first_dim = d_poses[0].shape[1]
-            for i, d_pose in enumerate(d_poses):
-                if d_pose.shape[1] != first_dim:
-                    logger.warning(f"Sequence {i} has different feature dim: {d_pose.shape[1]} vs {first_dim}")
+            logger.info(f"Found {len(npy_files)} .npy files")
             
-            # Concatenate all sequences
+            # Load all sequences
             all_features_list = []
             sequence_lengths = []
             sequence_starts = []
             current_start = 0
             
-            for i, d_pose in enumerate(d_poses):
-                num_frames = d_pose.shape[0]
-                all_features_list.append(d_pose)
-                sequence_lengths.append(num_frames)
-                sequence_starts.append(current_start)
-                current_start += num_frames
+            for i, npy_file in enumerate(tqdm(npy_files, desc="Loading .npy files")):
+                try:
+                    sequence = np.load(npy_file)  # (num_frames, feature_dim)
+                    
+                    if len(sequence.shape) != 2:
+                        logger.warning(f"Skipping {npy_file.name}: expected 2D array, got shape {sequence.shape}")
+                        continue
+                    
+                    num_frames = sequence.shape[0]
+                    all_features_list.append(sequence)
+                    sequence_lengths.append(num_frames)
+                    sequence_starts.append(current_start)
+                    current_start += num_frames
+                    
+                except Exception as e:
+                    logger.warning(f"Failed to load {npy_file.name}: {e}")
+                    continue
+            
+            if len(all_features_list) == 0:
+                raise ValueError("No valid sequences loaded from .npy files")
+            
+            # Check feature dimensions are consistent
+            first_dim = all_features_list[0].shape[1]
+            for i, seq in enumerate(all_features_list):
+                if seq.shape[1] != first_dim:
+                    logger.warning(f"Sequence {i} has different feature dim: {seq.shape[1]} vs {first_dim}")
             
             # Concatenate into single array
-            all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, D_POSE)
+            all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, feature_dim)
             sequence_lengths = np.array(sequence_lengths, dtype=np.int64)
             sequence_starts = np.array(sequence_starts, dtype=np.int64)
             
-            logger.info(f"Concatenated {num_sequences} sequences into {all_features.shape[0]} total frames")
+            logger.info(f"Loaded {len(all_features_list)} sequences into {all_features.shape[0]} total frames")
+            logger.info(f"Feature dimension: {first_dim}")
             
-            # Normalize features (zero mean, unit variance per feature dimension)
+        elif batch_summary_path.suffix == '.npz':
+            # Old format: batch_summary.npz file
+            logger.info(f"Loading data from {batch_summary_path}...")
+            data = np.load(batch_summary_path, allow_pickle=True)
+            
+            # Check if it's the new batch summary format or old format
+            if 'all_normalized_features' in data:
+                # Old format: already processed
+                all_features = data['all_normalized_features']  # (total_frames, D_POSE)
+                sequence_lengths = data['sequence_lengths']
+                sequence_starts = data['sequence_starts']
+                already_normalized = True
+                logger.info("Loaded preprocessed data (old format)")
+            elif 'd_pose' in data:
+                # New batch summary format: need to process
+                logger.info("Detected batch summary format - processing...")
+                d_poses = data['d_pose']  # Object array of (N_i, D) arrays
+                num_sequences = len(d_poses)
+                
+                logger.info(f"Found {num_sequences} sequences")
+                
+                # Check feature dimensions are consistent
+                first_dim = d_poses[0].shape[1]
+                for i, d_pose in enumerate(d_poses):
+                    if d_pose.shape[1] != first_dim:
+                        logger.warning(f"Sequence {i} has different feature dim: {d_pose.shape[1]} vs {first_dim}")
+                
+                # Concatenate all sequences
+                all_features_list = []
+                sequence_lengths = []
+                sequence_starts = []
+                current_start = 0
+                
+                for i, d_pose in enumerate(d_poses):
+                    num_frames = d_pose.shape[0]
+                    all_features_list.append(d_pose)
+                    sequence_lengths.append(num_frames)
+                    sequence_starts.append(current_start)
+                    current_start += num_frames
+                
+                # Concatenate into single array
+                all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, D_POSE)
+                sequence_lengths = np.array(sequence_lengths, dtype=np.int64)
+                sequence_starts = np.array(sequence_starts, dtype=np.int64)
+                
+                logger.info(f"Concatenated {num_sequences} sequences into {all_features.shape[0]} total frames")
+            else:
+                raise ValueError("Unknown data format. Expected 'all_normalized_features' or 'd_pose' key.")
+        else:
+            raise ValueError(f"Unknown input format. Expected directory or .npz file, got: {batch_summary_path}")
+        
+        # Normalize features (zero mean, unit variance per feature dimension)
+        # Only normalize if not already normalized (old format with 'all_normalized_features' is already normalized)
+        if not already_normalized:
             logger.info("Normalizing features...")
-            feature_mean = np.mean(all_features, axis=0, keepdims=True)  # (1, D_POSE)
-            feature_std = np.std(all_features, axis=0, keepdims=True)  # (1, D_POSE)
+            feature_mean = np.mean(all_features, axis=0, keepdims=True)  # (1, feature_dim)
+            feature_std = np.std(all_features, axis=0, keepdims=True)  # (1, feature_dim)
             feature_std = np.where(feature_std < 1e-8, 1.0, feature_std)  # Avoid division by zero
             
             all_features = (all_features - feature_mean) / feature_std
@@ -188,9 +253,6 @@ def train_rvq_vae(
             logger.info("Features normalized (zero mean, unit variance)")
             logger.info(f"  Feature mean range: [{feature_mean.min():.4f}, {feature_mean.max():.4f}]")
             logger.info(f"  Feature std range: [{feature_std.min():.4f}, {feature_std.max():.4f}]")
-            
-        else:
-            raise ValueError("Unknown data format. Expected 'all_normalized_features' or 'd_pose' key.")
         
         logger.info("Data loaded successfully")
     except Exception as e:
@@ -317,6 +379,12 @@ def train_rvq_vae(
         start_epoch = checkpoint['epoch']
         best_loss = checkpoint.get('best_loss', float('inf'))
         logger.info(f"Resumed from epoch {start_epoch}, best loss: {best_loss:.6f}")
+        
+        # Update learning rate for fine-tuning (override the loaded optimizer state)
+        for param_group in optimizer.param_groups:
+            old_lr = param_group['lr']
+            param_group['lr'] = learning_rate
+            logger.info(f"Updated learning rate from {old_lr:.2e} to {learning_rate:.2e} for fine-tuning")
     
     # Initialize wandb
     wandb.init(
@@ -357,6 +425,11 @@ def train_rvq_vae(
     recon_losses = []
     commit_losses = []
     
+    # Initialize variables in case training fails early
+    avg_loss = float('inf')
+    avg_recon_loss = float('inf')
+    avg_commit_loss = float('inf')
+    
     for epoch in range(start_epoch, num_epochs):
         model.train()
         
@@ -387,7 +460,7 @@ def train_rvq_vae(
             try:
                 # Forward pass with mixed precision
                 if use_amp:
-                    with torch.cuda.amp.autocast(dtype=dtype):
+                    with torch.amp.autocast(device_type='cuda', dtype=dtype):
                         # Forward through RVQ-VAE
                         reconstructed, tokens, commitment_loss = model(x, return_tokens=True)
                         
@@ -447,41 +520,47 @@ def train_rvq_vae(
                         optimizer.step()
                     optimizer.zero_grad()
                 
+                # Detach tensors and get values before deleting to break computation graph
+                total_loss_val = total_loss.detach().item() * gradient_accumulation_steps
+                recon_loss_val = recon_loss.detach().item() * gradient_accumulation_steps
+                commit_loss_val = commitment_loss.detach().item() * gradient_accumulation_steps
+                
                 # Accumulate losses (multiply by accumulation steps to get true loss)
-                epoch_loss += total_loss.item() * gradient_accumulation_steps
-                epoch_recon_loss += recon_loss.item() * gradient_accumulation_steps
-                epoch_commit_loss += commitment_loss.item() * gradient_accumulation_steps
-                batch_losses.append(total_loss.item() * gradient_accumulation_steps)
+                epoch_loss += total_loss_val
+                epoch_recon_loss += recon_loss_val
+                epoch_commit_loss += commit_loss_val
+                batch_losses.append(total_loss_val)
                 num_batches += 1
                 
                 # Update progress bar
                 pbar.set_postfix({
-                    'loss': f'{total_loss.item() * gradient_accumulation_steps:.6f}',
-                    'recon': f'{recon_loss.item() * gradient_accumulation_steps:.6f}',
-                    'commit': f'{commitment_loss.item() * gradient_accumulation_steps:.6f}'
+                    'loss': f'{total_loss_val:.6f}',
+                    'recon': f'{recon_loss_val:.6f}',
+                    'commit': f'{commit_loss_val:.6f}'
                 })
                 
                 # Log detailed batch info occasionally
                 if batch_idx % 50 == 0:
                     logger.debug(
                         f"Epoch {epoch+1}, Batch {batch_idx}/{len(dataloader)}, "
-                        f"Total Loss: {total_loss.item() * gradient_accumulation_steps:.6f}, "
-                        f"Recon Loss: {recon_loss.item() * gradient_accumulation_steps:.6f}, "
-                        f"Commit Loss: {commitment_loss.item() * gradient_accumulation_steps:.6f}"
+                        f"Total Loss: {total_loss_val:.6f}, "
+                        f"Recon Loss: {recon_loss_val:.6f}, "
+                        f"Commit Loss: {commit_loss_val:.6f}"
                     )
                 
                 # Log batch metrics to wandb (every 10 batches to avoid too much logging)
                 if batch_idx % 10 == 0:
                     wandb.log({
-                        'batch_loss': total_loss.item() * gradient_accumulation_steps,
-                        'batch_recon_loss': recon_loss.item() * gradient_accumulation_steps,
-                        'batch_commit_loss': commitment_loss.item() * gradient_accumulation_steps,
+                        'batch_loss': total_loss_val,
+                        'batch_recon_loss': recon_loss_val,
+                        'batch_commit_loss': commit_loss_val,
                         'epoch': epoch + 1,
                         'batch': batch_idx,
                         'global_step': epoch * len(dataloader) + batch_idx
                     })
                 
                 # Memory cleanup: delete intermediate tensors
+                # Note: tokens are not part of the loss computation graph, so we can delete them directly
                 del reconstructed, tokens, commitment_loss, total_loss, recon_loss, x
                 
                 # Periodic cache clearing (every 10 batches)
@@ -504,16 +583,28 @@ def train_rvq_vae(
                 optimizer.step()
             optimizer.zero_grad()
         
-        # Memory cleanup after epoch: clear CUDA cache and run garbage collection
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        gc.collect()
-        
+        # Compute statistics before cleanup
         avg_loss = epoch_loss / num_batches
         avg_recon_loss = epoch_recon_loss / num_batches
         avg_commit_loss = epoch_commit_loss / num_batches
-        min_batch_loss = min(batch_losses)
-        max_batch_loss = max(batch_losses)
+        min_batch_loss = min(batch_losses) if batch_losses else 0.0
+        max_batch_loss = max(batch_losses) if batch_losses else 0.0
+        
+        # Memory cleanup after epoch: clear CUDA cache and run garbage collection
+        # Clear batch_losses list to free memory
+        batch_losses.clear()
+        
+        # Synchronize CUDA operations before clearing cache
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        
+        # Run garbage collection
+        gc.collect()
+        
+        # Force another cache clear after GC
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         train_losses.append(avg_loss)
         recon_losses.append(avg_recon_loss)
         commit_losses.append(avg_commit_loss)
@@ -691,11 +782,24 @@ def train_rvq_vae(
     logger.info(f"Training history saved: {history_path}")
     
     # Log final summary to wandb
-    improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100) if train_losses[0] > 0 else 0
+    # Compute improvement percentage
+    if len(train_losses) > 0 and train_losses[0] > 0:
+        improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100)
+        final_loss = train_losses[-1]
+        final_recon_loss = recon_losses[-1] if len(recon_losses) > 0 else avg_recon_loss
+        final_commit_loss = commit_losses[-1] if len(commit_losses) > 0 else avg_commit_loss
+    else:
+        improvement_pct = 0.0
+        final_loss = avg_loss
+        final_recon_loss = avg_recon_loss
+        final_commit_loss = avg_commit_loss
+        if len(train_losses) == 0:
+            logger.warning("No training epochs completed, cannot compute final summary")
+    
     wandb.summary.update({
-        'final_loss': train_losses[-1],
-        'final_recon_loss': recon_losses[-1],
-        'final_commit_loss': commit_losses[-1],
+        'final_loss': final_loss,
+        'final_recon_loss': final_recon_loss,
+        'final_commit_loss': final_commit_loss,
         'best_loss': best_loss,
         'improvement_percent': improvement_pct,
         'total_epochs': num_epochs,
@@ -705,7 +809,7 @@ def train_rvq_vae(
     logger.info("=" * 60)
     logger.info("Training script completed successfully!")
     logger.info(f"Best loss: {best_loss:.6f}")
-    logger.info(f"Final loss: {train_losses[-1]:.6f}")
+    logger.info(f"Final loss: {final_loss:.6f}")
     logger.info(f"Improvement: {improvement_pct:.2f}%")
     logger.info("=" * 60)
 
@@ -718,7 +822,7 @@ if __name__ == "__main__":
         "--batch_summary",
         type=str,
         default="data/batch_summary.npz",
-        help="Path to batch_summary.npz file"
+        help="Path to batch_summary.npz file OR directory containing .npy files (from motion_process.py)"
     )
     parser.add_argument(
         "--output_dir",
