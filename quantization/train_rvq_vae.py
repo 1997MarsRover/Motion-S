@@ -36,6 +36,52 @@ from quantization.encoder_rvq_vae import (
 from tokenizer.train_tokenizer import MotionDataset, collate_fn
 
 
+def length_to_mask(length, max_len, device=None):
+    """
+    Create a mask from sequence lengths.
+    
+    Args:
+        length: (B,) tensor of sequence lengths
+        max_len: maximum sequence length
+        device: device for the mask
+    
+    Returns:
+        mask: (B, max_len) boolean tensor (True = valid, False = padding)
+    """
+    if device is None:
+        device = length.device
+    
+    if isinstance(length, list):
+        length = torch.tensor(length)
+    
+    length = length.to(device)
+    mask = torch.arange(max_len, device=device).expand(
+        len(length), max_len
+    ) < length.unsqueeze(1)
+    return mask
+
+
+def update_lr_warm_up(optimizer, iteration, warm_up_iter, base_lr):
+    """
+    Linear warm-up for learning rate.
+    
+    Args:
+        optimizer: optimizer to update
+        iteration: current iteration
+        warm_up_iter: number of warm-up iterations
+        base_lr: base learning rate
+    
+    Returns:
+        current_lr: current learning rate
+    """
+    if iteration < warm_up_iter:
+        current_lr = base_lr * (iteration + 1) / (warm_up_iter + 1)
+        for param_group in optimizer.param_groups:
+            param_group['lr'] = current_lr
+        return current_lr
+    return base_lr
+
+
 def setup_logging(output_dir, log_level=logging.INFO):
     """
     Setup logging to both file and console.
@@ -102,13 +148,27 @@ def train_rvq_vae(
     num_epochs=100,
     learning_rate=2e-4,
     device='cuda' if torch.cuda.is_available() else 'cpu',
-    save_interval=10,
     max_seq_length=None,
     log_level=logging.INFO,
     resume_from=None,
     gradient_accumulation_steps=1,
     use_mixed_precision=True,
-    mixed_precision_dtype='float16'
+    mixed_precision_dtype='float16',
+    # New parameters for SnapMoGen-style training
+    lambda_global=1.5,
+    lambda_commit=0.02,
+    lambda_vel=2.0,
+    use_smooth_l1=True,
+    use_sequence_masking=True,
+    warm_up_iter=2000,
+    lr_scheduler='multistep',
+    lr_milestones=[300, 700],
+    lr_gamma=0.3,
+    gradient_clip_norm=0.5,
+    use_ema=False,
+    ema_decay=0.9999,
+    eval_interval=10,
+    weight_decay=0.0
 ):
     """
     Train the RVQ-VAE model.
@@ -337,13 +397,52 @@ def train_rvq_vae(
     logger.info(f"  - EMA decay: {decay}")
     logger.info(f"  - Quantization dropout: {quantization_dropout}")
     
-    # Loss and optimizer
-    optimizer = optim.Adam(
+    # Loss and optimizer (AdamW with SnapMoGen-style config)
+    optimizer = optim.AdamW(
         model.parameters(),
-        lr=learning_rate
+        lr=learning_rate,
+        betas=(0.9, 0.99),
+        weight_decay=weight_decay
     )
-    logger.info(f"Optimizer: Adam with learning_rate={learning_rate}")
-    logger.info(f"Loss function: L1(reconstruction) + {beta} * commitment_loss")
+    logger.info(f"Optimizer: AdamW with learning_rate={learning_rate}, betas=(0.9, 0.99), weight_decay={weight_decay}")
+    logger.info(f"Loss function: Multi-component (recon + global*{lambda_global} + commit*{lambda_commit} + vel*{lambda_vel})")
+    logger.info(f"  - Using {'SmoothL1' if use_smooth_l1 else 'L1'} loss")
+    logger.info(f"  - Sequence masking: {'Enabled' if use_sequence_masking else 'Disabled'}")
+    
+    # Learning rate scheduler
+    if lr_scheduler == 'multistep':
+        scheduler = optim.lr_scheduler.MultiStepLR(
+            optimizer,
+            milestones=lr_milestones,
+            gamma=lr_gamma
+        )
+        logger.info(f"LR Scheduler: MultiStepLR with milestones={lr_milestones}, gamma={lr_gamma}")
+    elif lr_scheduler == 'cosine':
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=num_epochs,
+            eta_min=1e-6
+        )
+        logger.info(f"LR Scheduler: CosineAnnealingLR with T_max={num_epochs}")
+    else:
+        scheduler = None
+        logger.info("LR Scheduler: None (constant learning rate)")
+    
+    # EMA (Exponential Moving Average) model
+    ema_model = None
+    if use_ema:
+        from copy import deepcopy
+        ema_model = deepcopy(model).to(device)
+        ema_model.eval()
+        for param in ema_model.parameters():
+            param.requires_grad = False
+        logger.info(f"EMA enabled with decay={ema_decay}")
+    
+    def update_ema(ema_model, model, decay=0.9999):
+        """Update EMA model parameters."""
+        with torch.no_grad():
+            for ema_param, param in zip(ema_model.parameters(), model.parameters()):
+                ema_param.data.mul_(decay).add_(param.data, alpha=1 - decay)
     
     # Mixed precision training setup
     use_amp = use_mixed_precision and device != 'cpu' and torch.cuda.is_available()
@@ -371,20 +470,20 @@ def train_rvq_vae(
     # Resume from checkpoint if provided
     start_epoch = 0
     best_loss = float('inf')
+    global_iter = 0
     if resume_from is not None:
         logger.info(f"Resuming from checkpoint: {resume_from}")
         checkpoint = torch.load(resume_from, map_location=device)
         model.load_state_dict(checkpoint['model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        if scheduler is not None and 'scheduler' in checkpoint:
+            scheduler.load_state_dict(checkpoint['scheduler'])
+        if use_ema and ema_model is not None and 'ema_model' in checkpoint:
+            ema_model.load_state_dict(checkpoint['ema_model'])
         start_epoch = checkpoint['epoch']
         best_loss = checkpoint.get('best_loss', float('inf'))
-        logger.info(f"Resumed from epoch {start_epoch}, best loss: {best_loss:.6f}")
-        
-        # Update learning rate for fine-tuning (override the loaded optimizer state)
-        for param_group in optimizer.param_groups:
-            old_lr = param_group['lr']
-            param_group['lr'] = learning_rate
-            logger.info(f"Updated learning rate from {old_lr:.2e} to {learning_rate:.2e} for fine-tuning")
+        global_iter = checkpoint.get('global_iter', start_epoch * len(dataloader))
+        logger.info(f"Resumed from epoch {start_epoch}, iteration {global_iter}, best loss: {best_loss:.6f}")
     
     # Initialize wandb
     wandb.init(
@@ -402,6 +501,20 @@ def train_rvq_vae(
             'decay': decay,
             'quantization_dropout': quantization_dropout,
             'beta': beta,
+            'lambda_global': lambda_global,
+            'lambda_commit': lambda_commit,
+            'lambda_vel': lambda_vel,
+            'use_smooth_l1': use_smooth_l1,
+            'use_sequence_masking': use_sequence_masking,
+            'warm_up_iter': warm_up_iter,
+            'lr_scheduler': lr_scheduler,
+            'lr_milestones': lr_milestones,
+            'lr_gamma': lr_gamma,
+            'gradient_clip_norm': gradient_clip_norm,
+            'use_ema': use_ema,
+            'ema_decay': ema_decay,
+            'eval_interval': eval_interval,
+            'weight_decay': weight_decay,
             'batch_size': batch_size,
             'num_epochs': num_epochs,
             'learning_rate': learning_rate,
@@ -423,18 +536,17 @@ def train_rvq_vae(
     
     train_losses = []
     recon_losses = []
+    global_losses = []
+    vel_losses = []
     commit_losses = []
-    
-    # Initialize variables in case training fails early
-    avg_loss = float('inf')
-    avg_recon_loss = float('inf')
-    avg_commit_loss = float('inf')
     
     for epoch in range(start_epoch, num_epochs):
         model.train()
         
         epoch_loss = 0.0
         epoch_recon_loss = 0.0
+        epoch_global_loss = 0.0
+        epoch_vel_loss = 0.0
         epoch_commit_loss = 0.0
         num_batches = 0
         batch_losses = []
@@ -445,11 +557,21 @@ def train_rvq_vae(
         optimizer.zero_grad()  # Zero gradients at the start of epoch
         
         for batch_idx, (batch_features, batch_lengths) in enumerate(pbar):
+            global_iter += 1
+            
             # batch_features: (B, N, D_POSE)
             B, N, D = batch_features.shape
             
             # Move to device
             batch_features = batch_features.to(device, non_blocking=True)
+            batch_lengths = batch_lengths.to(device)
+            
+            # Create mask for sequence masking (if enabled)
+            mask = None
+            if use_sequence_masking:
+                # Adjust lengths for downsampling
+                adjusted_lengths = (batch_lengths // downsampling_ratio) * downsampling_ratio
+                mask = length_to_mask(adjusted_lengths, N, device=device)  # (B, N)
             
             # Transpose for conv1d: (B, D_POSE, N)
             x = batch_features.transpose(1, 2)  # (B, D_POSE, N)
@@ -458,6 +580,12 @@ def train_rvq_vae(
             del batch_features
             
             try:
+                # Learning rate warm-up
+                if global_iter < warm_up_iter:
+                    current_lr = update_lr_warm_up(optimizer, global_iter, warm_up_iter, learning_rate)
+                else:
+                    current_lr = optimizer.param_groups[0]['lr']
+                
                 # Forward pass with mixed precision
                 if use_amp:
                     with torch.amp.autocast(device_type='cuda', dtype=dtype):
@@ -475,9 +603,14 @@ def train_rvq_vae(
                                 f"is not divisible by downsampling_ratio={downsampling_ratio}."
                             )
                         
-                        # Compute RVQ loss
-                        total_loss, recon_loss = compute_rvq_loss(
-                            reconstructed, x, commitment_loss, beta=beta
+                        # Compute multi-component RVQ loss with masking
+                        total_loss, loss_dict = compute_rvq_loss(
+                            reconstructed, x, commitment_loss,
+                            lambda_global=lambda_global,
+                            lambda_commit=lambda_commit,
+                            lambda_vel=lambda_vel,
+                            mask=mask,
+                            use_smooth_l1=use_smooth_l1
                         )
                         
                         # Scale loss for gradient accumulation
@@ -497,9 +630,14 @@ def train_rvq_vae(
                             f"is not divisible by downsampling_ratio={downsampling_ratio}."
                         )
                     
-                    # Compute RVQ loss
-                    total_loss, recon_loss = compute_rvq_loss(
-                        reconstructed, x, commitment_loss, beta=beta
+                    # Compute multi-component RVQ loss with masking
+                    total_loss, loss_dict = compute_rvq_loss(
+                        reconstructed, x, commitment_loss,
+                        lambda_global=lambda_global,
+                        lambda_commit=lambda_commit,
+                        lambda_vel=lambda_vel,
+                        mask=mask,
+                        use_smooth_l1=use_smooth_l1
                     )
                     
                     # Scale loss for gradient accumulation
@@ -511,6 +649,14 @@ def train_rvq_vae(
                 else:
                     total_loss.backward()
                 
+                # Gradient clipping (before optimizer step)
+                if gradient_clip_norm > 0:
+                    if use_amp:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=gradient_clip_norm)
+                    else:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=gradient_clip_norm)
+                
                 # Update weights every gradient_accumulation_steps
                 if (batch_idx + 1) % gradient_accumulation_steps == 0:
                     if use_amp:
@@ -519,15 +665,23 @@ def train_rvq_vae(
                     else:
                         optimizer.step()
                     optimizer.zero_grad()
+                    
+                    # Update EMA model
+                    if use_ema and ema_model is not None:
+                        update_ema(ema_model, model, decay=ema_decay)
                 
                 # Detach tensors and get values before deleting to break computation graph
                 total_loss_val = total_loss.detach().item() * gradient_accumulation_steps
-                recon_loss_val = recon_loss.detach().item() * gradient_accumulation_steps
-                commit_loss_val = commitment_loss.detach().item() * gradient_accumulation_steps
+                recon_loss_val = loss_dict['loss_rec'] * gradient_accumulation_steps
+                global_loss_val = loss_dict['loss_global'] * gradient_accumulation_steps
+                vel_loss_val = loss_dict['loss_vel'] * gradient_accumulation_steps
+                commit_loss_val = loss_dict['loss_commit'] * gradient_accumulation_steps
                 
                 # Accumulate losses (multiply by accumulation steps to get true loss)
                 epoch_loss += total_loss_val
                 epoch_recon_loss += recon_loss_val
+                epoch_global_loss += global_loss_val
+                epoch_vel_loss += vel_loss_val
                 epoch_commit_loss += commit_loss_val
                 batch_losses.append(total_loss_val)
                 num_batches += 1
@@ -536,7 +690,10 @@ def train_rvq_vae(
                 pbar.set_postfix({
                     'loss': f'{total_loss_val:.6f}',
                     'recon': f'{recon_loss_val:.6f}',
-                    'commit': f'{commit_loss_val:.6f}'
+                    'global': f'{global_loss_val:.6f}',
+                    'vel': f'{vel_loss_val:.6f}',
+                    'commit': f'{commit_loss_val:.6f}',
+                    'lr': f'{current_lr:.2e}'
                 })
                 
                 # Log detailed batch info occasionally
@@ -544,8 +701,9 @@ def train_rvq_vae(
                     logger.debug(
                         f"Epoch {epoch+1}, Batch {batch_idx}/{len(dataloader)}, "
                         f"Total Loss: {total_loss_val:.6f}, "
-                        f"Recon Loss: {recon_loss_val:.6f}, "
-                        f"Commit Loss: {commit_loss_val:.6f}"
+                        f"Recon: {recon_loss_val:.6f}, Global: {global_loss_val:.6f}, "
+                        f"Vel: {vel_loss_val:.6f}, Commit: {commit_loss_val:.6f}, "
+                        f"LR: {current_lr:.2e}"
                     )
                 
                 # Log batch metrics to wandb (every 10 batches to avoid too much logging)
@@ -553,15 +711,20 @@ def train_rvq_vae(
                     wandb.log({
                         'batch_loss': total_loss_val,
                         'batch_recon_loss': recon_loss_val,
+                        'batch_global_loss': global_loss_val,
+                        'batch_vel_loss': vel_loss_val,
                         'batch_commit_loss': commit_loss_val,
+                        'learning_rate': current_lr,
                         'epoch': epoch + 1,
                         'batch': batch_idx,
-                        'global_step': epoch * len(dataloader) + batch_idx
+                        'global_step': global_iter
                     })
                 
                 # Memory cleanup: delete intermediate tensors
                 # Note: tokens are not part of the loss computation graph, so we can delete them directly
-                del reconstructed, tokens, commitment_loss, total_loss, recon_loss, x
+                del reconstructed, tokens, commitment_loss, total_loss, loss_dict, x
+                if mask is not None:
+                    del mask
                 
                 # Periodic cache clearing (every 10 batches)
                 if batch_idx % 10 == 0 and torch.cuda.is_available():
@@ -583,9 +746,15 @@ def train_rvq_vae(
                 optimizer.step()
             optimizer.zero_grad()
         
+        # Update learning rate scheduler (after warm-up)
+        if scheduler is not None and global_iter >= warm_up_iter:
+            scheduler.step()
+        
         # Compute statistics before cleanup
         avg_loss = epoch_loss / num_batches
         avg_recon_loss = epoch_recon_loss / num_batches
+        avg_global_loss = epoch_global_loss / num_batches
+        avg_vel_loss = epoch_vel_loss / num_batches
         avg_commit_loss = epoch_commit_loss / num_batches
         min_batch_loss = min(batch_losses) if batch_losses else 0.0
         max_batch_loss = max(batch_losses) if batch_losses else 0.0
@@ -607,6 +776,8 @@ def train_rvq_vae(
             torch.cuda.empty_cache()
         train_losses.append(avg_loss)
         recon_losses.append(avg_recon_loss)
+        global_losses.append(avg_global_loss)
+        vel_losses.append(avg_vel_loss)
         commit_losses.append(avg_commit_loss)
         
         # Log memory usage if CUDA is available
@@ -617,43 +788,109 @@ def train_rvq_vae(
             reserved = torch.cuda.memory_reserved(0) / 1024**3  # GB
             logger.info(f"GPU Memory - Allocated: {allocated:.2f} GB, Reserved: {reserved:.2f} GB")
         
+        current_lr = optimizer.param_groups[0]['lr']
         logger.info(f"Epoch {epoch+1}/{num_epochs} completed")
         logger.info(f"  - Average Total Loss: {avg_loss:.6f}")
         logger.info(f"  - Average Recon Loss: {avg_recon_loss:.6f}")
+        logger.info(f"  - Average Global Loss: {avg_global_loss:.6f}")
+        logger.info(f"  - Average Vel Loss: {avg_vel_loss:.6f}")
         logger.info(f"  - Average Commit Loss: {avg_commit_loss:.6f}")
         logger.info(f"  - Min Batch Loss: {min_batch_loss:.6f}")
         logger.info(f"  - Max Batch Loss: {max_batch_loss:.6f}")
+        logger.info(f"  - Learning Rate: {current_lr:.2e}")
         
         # Log epoch metrics to wandb
         log_dict = {
             'epoch': epoch + 1,
             'train_loss': avg_loss,
             'recon_loss': avg_recon_loss,
+            'global_loss': avg_global_loss,
+            'vel_loss': avg_vel_loss,
             'commit_loss': avg_commit_loss,
             'min_batch_loss': min_batch_loss,
             'max_batch_loss': max_batch_loss,
             'best_loss': best_loss,
+            'learning_rate': current_lr,
         }
         if torch.cuda.is_available() and allocated is not None:
             log_dict['gpu_memory_allocated_gb'] = allocated
             log_dict['gpu_memory_reserved_gb'] = reserved
         wandb.log(log_dict)
         
-        # Save checkpoint
-        if (epoch + 1) % save_interval == 0 or avg_loss < best_loss:
-            is_best = avg_loss < best_loss
-            if is_best:
-                best_loss = avg_loss
-                logger.info(f"  → New best loss: {best_loss:.6f}")
+        # Evaluation (if enabled and at evaluation interval)
+        eval_model = ema_model if (use_ema and ema_model is not None) else model
+        if eval_interval > 0 and (epoch + 1) % eval_interval == 0:
+            logger.info("Running evaluation...")
+            eval_model.eval()
+            eval_loss = 0.0
+            eval_recon_loss = 0.0
+            eval_batches = 0
             
-            checkpoint_path = output_dir / f"rvq_vae_epoch_{epoch+1}.pth"
+            with torch.no_grad():
+                for eval_batch_idx, (eval_features, eval_lengths) in enumerate(dataloader):
+                    eval_features = eval_features.to(device, non_blocking=True)
+                    eval_lengths = eval_lengths.to(device)
+                    
+                    # Create mask
+                    eval_mask = None
+                    if use_sequence_masking:
+                        adjusted_lengths = (eval_lengths // downsampling_ratio) * downsampling_ratio
+                        eval_mask = length_to_mask(adjusted_lengths, eval_features.shape[1], device=device)
+                    
+                    eval_x = eval_features.transpose(1, 2)
+                    
+                    # Forward pass
+                    eval_reconstructed, _, eval_commitment_loss = eval_model(eval_x, return_tokens=True)
+                    
+                    # Compute loss
+                    eval_total_loss, eval_loss_dict = compute_rvq_loss(
+                        eval_reconstructed, eval_x, eval_commitment_loss,
+                        lambda_global=lambda_global,
+                        lambda_commit=lambda_commit,
+                        lambda_vel=lambda_vel,
+                        mask=eval_mask,
+                        use_smooth_l1=use_smooth_l1
+                    )
+                    
+                    eval_loss += eval_total_loss.item()
+                    eval_recon_loss += eval_loss_dict['loss_rec']
+                    eval_batches += 1
+                    
+                    # Only evaluate on first few batches to save time
+                    if eval_batches >= 10:
+                        break
+            
+            avg_eval_loss = eval_loss / eval_batches
+            avg_eval_recon_loss = eval_recon_loss / eval_batches
+            
+            logger.info(f"  - Evaluation Loss: {avg_eval_loss:.6f}")
+            logger.info(f"  - Evaluation Recon Loss: {avg_eval_recon_loss:.6f}")
+            
+            wandb.log({
+                'eval_loss': avg_eval_loss,
+                'eval_recon_loss': avg_eval_recon_loss,
+                'epoch': epoch + 1
+            })
+            
+            # Reset model to train mode (EMA model stays in eval mode)
+            model.train()
+        
+        # Save best model only (overwrite if new best)
+        if avg_loss < best_loss:
+            best_loss = avg_loss
+            logger.info(f"  → New best loss: {best_loss:.6f}")
+            
+            best_model_path = output_dir / "rvq_vae_best.pth"
             try:
-                torch.save({
+                checkpoint_dict = {
                     'epoch': epoch + 1,
+                    'global_iter': global_iter,
                     'model_state_dict': model.state_dict(),
                     'optimizer_state_dict': optimizer.state_dict(),
                     'loss': avg_loss,
                     'recon_loss': avg_recon_loss,
+                    'global_loss': avg_global_loss,
+                    'vel_loss': avg_vel_loss,
                     'commit_loss': avg_commit_loss,
                     'best_loss': best_loss,
                     'config': {
@@ -668,47 +905,37 @@ def train_rvq_vae(
                         'commitment_cost': commitment_cost,
                         'decay': decay,
                         'quantization_dropout': quantization_dropout,
-                        'beta': beta,
+                        'lambda_global': lambda_global,
+                        'lambda_commit': lambda_commit,
+                        'lambda_vel': lambda_vel,
+                        'use_smooth_l1': use_smooth_l1,
+                        'use_sequence_masking': use_sequence_masking,
+                        'warm_up_iter': warm_up_iter,
+                        'lr_scheduler': lr_scheduler,
+                        'lr_milestones': lr_milestones,
+                        'lr_gamma': lr_gamma,
+                        'gradient_clip_norm': gradient_clip_norm,
+                        'use_ema': use_ema,
+                        'ema_decay': ema_decay,
                         'gradient_accumulation_steps': gradient_accumulation_steps,
                         'use_mixed_precision': use_mixed_precision,
                         'mixed_precision_dtype': mixed_precision_dtype,
+                        'weight_decay': weight_decay,
                     }
-                }, checkpoint_path)
-                logger.info(f"  → Checkpoint saved: {checkpoint_path}")
+                }
                 
-                # Save best model separately
-                if is_best:
-                    best_model_path = output_dir / "rvq_vae_best.pth"
-                    torch.save({
-                        'epoch': epoch + 1,
-                        'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
-                        'loss': avg_loss,
-                        'recon_loss': avg_recon_loss,
-                        'commit_loss': avg_commit_loss,
-                        'best_loss': best_loss,
-                        'config': {
-                            'input_dim': D_POSE,
-                            'output_dim': D_POSE,
-                            'latent_dim': latent_dim,
-                            'downsampling_ratio': downsampling_ratio,
-                            'num_layers': num_layers,
-                            'hidden_dim': hidden_dim,
-                            'num_quantizers': num_quantizers,
-                            'num_embeddings': num_embeddings,
-                            'commitment_cost': commitment_cost,
-                            'decay': decay,
-                        'quantization_dropout': quantization_dropout,
-                        'beta': beta,
-                        'gradient_accumulation_steps': gradient_accumulation_steps,
-                        'use_mixed_precision': use_mixed_precision,
-                        'mixed_precision_dtype': mixed_precision_dtype,
-                    }
-                }, best_model_path)
-                logger.info(f"  → Best model saved: {best_model_path}")
+                if scheduler is not None:
+                    checkpoint_dict['scheduler'] = scheduler.state_dict()
+                
+                if use_ema and ema_model is not None:
+                    checkpoint_dict['ema_model'] = ema_model.state_dict()
+                
+                # Overwrite best model file
+                torch.save(checkpoint_dict, best_model_path)
+                logger.info(f"  → Best model saved (overwritten): {best_model_path}")
                     
             except Exception as e:
-                logger.error(f"Failed to save checkpoint: {str(e)}")
+                logger.error(f"Failed to save best model: {str(e)}")
     
     # Save final model
     logger.info("=" * 60)
@@ -717,12 +944,15 @@ def train_rvq_vae(
     
     final_model_path = output_dir / "rvq_vae_final.pth"
     try:
-        torch.save({
+        final_checkpoint_dict = {
             'epoch': num_epochs,
+            'global_iter': global_iter,
             'model_state_dict': model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'loss': avg_loss,
             'recon_loss': avg_recon_loss,
+            'global_loss': avg_global_loss,
+            'vel_loss': avg_vel_loss,
             'commit_loss': avg_commit_loss,
             'best_loss': best_loss,
             'config': {
@@ -737,12 +967,32 @@ def train_rvq_vae(
                 'commitment_cost': commitment_cost,
                 'decay': decay,
                 'quantization_dropout': quantization_dropout,
-                'beta': beta,
+                'lambda_global': lambda_global,
+                'lambda_commit': lambda_commit,
+                'lambda_vel': lambda_vel,
+                'use_smooth_l1': use_smooth_l1,
+                'use_sequence_masking': use_sequence_masking,
+                'warm_up_iter': warm_up_iter,
+                'lr_scheduler': lr_scheduler,
+                'lr_milestones': lr_milestones,
+                'lr_gamma': lr_gamma,
+                'gradient_clip_norm': gradient_clip_norm,
+                'use_ema': use_ema,
+                'ema_decay': ema_decay,
                 'gradient_accumulation_steps': gradient_accumulation_steps,
                 'use_mixed_precision': use_mixed_precision,
                 'mixed_precision_dtype': mixed_precision_dtype,
+                'weight_decay': weight_decay,
             }
-        }, final_model_path)
+        }
+        
+        if scheduler is not None:
+            final_checkpoint_dict['scheduler'] = scheduler.state_dict()
+        
+        if use_ema and ema_model is not None:
+            final_checkpoint_dict['ema_model'] = ema_model.state_dict()
+        
+        torch.save(final_checkpoint_dict, final_model_path)
         logger.info(f"Final model saved: {final_model_path}")
     except Exception as e:
         logger.error(f"Failed to save final model: {str(e)}")
@@ -751,6 +1001,8 @@ def train_rvq_vae(
     training_history = {
         'train_losses': train_losses,
         'recon_losses': recon_losses,
+        'global_losses': global_losses,
+        'vel_losses': vel_losses,
         'commit_losses': commit_losses,
         'best_loss': best_loss,
         'num_epochs': num_epochs,
@@ -766,13 +1018,25 @@ def train_rvq_vae(
             'commitment_cost': commitment_cost,
             'decay': decay,
             'quantization_dropout': quantization_dropout,
-            'beta': beta,
+            'lambda_global': lambda_global,
+            'lambda_commit': lambda_commit,
+            'lambda_vel': lambda_vel,
+            'use_smooth_l1': use_smooth_l1,
+            'use_sequence_masking': use_sequence_masking,
+            'warm_up_iter': warm_up_iter,
+            'lr_scheduler': lr_scheduler,
+            'lr_milestones': lr_milestones,
+            'lr_gamma': lr_gamma,
+            'gradient_clip_norm': gradient_clip_norm,
+            'use_ema': use_ema,
+            'ema_decay': ema_decay,
             'batch_size': batch_size,
             'learning_rate': learning_rate,
             'gradient_accumulation_steps': gradient_accumulation_steps,
             'effective_batch_size': effective_batch_size,
             'use_mixed_precision': use_mixed_precision,
             'mixed_precision_dtype': mixed_precision_dtype,
+            'weight_decay': weight_decay,
         }
     }
     
@@ -782,24 +1046,13 @@ def train_rvq_vae(
     logger.info(f"Training history saved: {history_path}")
     
     # Log final summary to wandb
-    # Compute improvement percentage
-    if len(train_losses) > 0 and train_losses[0] > 0:
-        improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100)
-        final_loss = train_losses[-1]
-        final_recon_loss = recon_losses[-1] if len(recon_losses) > 0 else avg_recon_loss
-        final_commit_loss = commit_losses[-1] if len(commit_losses) > 0 else avg_commit_loss
-    else:
-        improvement_pct = 0.0
-        final_loss = avg_loss
-        final_recon_loss = avg_recon_loss
-        final_commit_loss = avg_commit_loss
-        if len(train_losses) == 0:
-            logger.warning("No training epochs completed, cannot compute final summary")
-    
+    improvement_pct = ((train_losses[0] - train_losses[-1]) / train_losses[0] * 100) if train_losses[0] > 0 else 0
     wandb.summary.update({
-        'final_loss': final_loss,
-        'final_recon_loss': final_recon_loss,
-        'final_commit_loss': final_commit_loss,
+        'final_loss': train_losses[-1],
+        'final_recon_loss': recon_losses[-1],
+        'final_global_loss': global_losses[-1],
+        'final_vel_loss': vel_losses[-1],
+        'final_commit_loss': commit_losses[-1],
         'best_loss': best_loss,
         'improvement_percent': improvement_pct,
         'total_epochs': num_epochs,
@@ -809,7 +1062,7 @@ def train_rvq_vae(
     logger.info("=" * 60)
     logger.info("Training script completed successfully!")
     logger.info(f"Best loss: {best_loss:.6f}")
-    logger.info(f"Final loss: {final_loss:.6f}")
+    logger.info(f"Final loss: {train_losses[-1]:.6f}")
     logger.info(f"Improvement: {improvement_pct:.2f}%")
     logger.info("=" * 60)
 
@@ -909,12 +1162,6 @@ if __name__ == "__main__":
         help="Learning rate (default: 2e-4)"
     )
     parser.add_argument(
-        "--save_interval",
-        type=int,
-        default=10,
-        help="Save checkpoint every N epochs (default: 10)"
-    )
-    parser.add_argument(
         "--max_seq_length",
         type=int,
         default=None,
@@ -961,6 +1208,106 @@ if __name__ == "__main__":
              "bfloat16 is recommended for newer GPUs (A100, H100)"
     )
     
+    # SnapMoGen-style training parameters
+    parser.add_argument(
+        "--lambda_global",
+        type=float,
+        default=1.5,
+        help="Weight for global/root loss (default: 1.5, SnapMoGen style)"
+    )
+    parser.add_argument(
+        "--lambda_commit",
+        type=float,
+        default=0.02,
+        help="Weight for commitment loss (default: 0.02, SnapMoGen style)"
+    )
+    parser.add_argument(
+        "--lambda_vel",
+        type=float,
+        default=2.0,
+        help="Weight for velocity loss (default: 2.0, SnapMoGen style)"
+    )
+    parser.add_argument(
+        "--use_smooth_l1",
+        action="store_true",
+        default=True,
+        help="Use SmoothL1Loss instead of L1Loss (default: True)"
+    )
+    parser.add_argument(
+        "--no_smooth_l1",
+        dest="use_smooth_l1",
+        action="store_false",
+        help="Disable SmoothL1Loss, use L1Loss"
+    )
+    parser.add_argument(
+        "--use_sequence_masking",
+        action="store_true",
+        default=True,
+        help="Use sequence masking for variable-length sequences (default: True)"
+    )
+    parser.add_argument(
+        "--no_sequence_masking",
+        dest="use_sequence_masking",
+        action="store_false",
+        help="Disable sequence masking"
+    )
+    parser.add_argument(
+        "--warm_up_iter",
+        type=int,
+        default=2000,
+        help="Number of warm-up iterations for learning rate (default: 2000)"
+    )
+    parser.add_argument(
+        "--lr_scheduler",
+        type=str,
+        default="multistep",
+        choices=["multistep", "cosine", "none"],
+        help="Learning rate scheduler: multistep, cosine, or none (default: multistep)"
+    )
+    parser.add_argument(
+        "--lr_milestones",
+        type=int,
+        nargs="+",
+        default=[300, 700],
+        help="Milestones for MultiStepLR scheduler (default: [300, 700])"
+    )
+    parser.add_argument(
+        "--lr_gamma",
+        type=float,
+        default=0.3,
+        help="Gamma for MultiStepLR scheduler (default: 0.3)"
+    )
+    parser.add_argument(
+        "--gradient_clip_norm",
+        type=float,
+        default=0.5,
+        help="Gradient clipping max norm (default: 0.5, set to 0 to disable)"
+    )
+    parser.add_argument(
+        "--use_ema",
+        action="store_true",
+        default=False,
+        help="Enable Exponential Moving Average (EMA) for model weights (default: False)"
+    )
+    parser.add_argument(
+        "--ema_decay",
+        type=float,
+        default=0.9999,
+        help="EMA decay rate (default: 0.9999)"
+    )
+    parser.add_argument(
+        "--eval_interval",
+        type=int,
+        default=10,
+        help="Evaluate every N epochs (default: 10, set to 0 to disable)"
+    )
+    parser.add_argument(
+        "--weight_decay",
+        type=float,
+        default=0.0,
+        help="Weight decay for AdamW optimizer (default: 0.0, SnapMoGen style)"
+    )
+    
     args = parser.parse_args()
     
     # Convert log level string to logging constant
@@ -982,12 +1329,26 @@ if __name__ == "__main__":
         batch_size=args.batch_size,
         num_epochs=args.num_epochs,
         learning_rate=args.learning_rate,
-        save_interval=args.save_interval,
         max_seq_length=args.max_seq_length,
         log_level=log_level,
         resume_from=args.resume_from,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         use_mixed_precision=args.use_mixed_precision,
-        mixed_precision_dtype=args.mixed_precision_dtype
+        mixed_precision_dtype=args.mixed_precision_dtype,
+        # SnapMoGen-style parameters
+        lambda_global=args.lambda_global,
+        lambda_commit=args.lambda_commit,
+        lambda_vel=args.lambda_vel,
+        use_smooth_l1=args.use_smooth_l1,
+        use_sequence_masking=args.use_sequence_masking,
+        warm_up_iter=args.warm_up_iter,
+        lr_scheduler=args.lr_scheduler,
+        lr_milestones=args.lr_milestones,
+        lr_gamma=args.lr_gamma,
+        gradient_clip_norm=args.gradient_clip_norm,
+        use_ema=args.use_ema,
+        ema_decay=args.ema_decay,
+        eval_interval=args.eval_interval,
+        weight_decay=args.weight_decay
     )
 
