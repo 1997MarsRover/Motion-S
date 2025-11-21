@@ -11,6 +11,7 @@ datasets/eng_sentences.tsv
 tokenizer_models/*
 quantization_models/*
 datasets/*
+SnapMoGen/
 SnapMoGen/*
 =3.8.7
 
