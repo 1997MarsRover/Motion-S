@@ -488,29 +488,117 @@ def decode_tokens_to_motion(tokens, model, device='cuda' if torch.cuda.is_availa
     return motion_np
 
 
-def compute_rvq_loss(reconstructed, target, commitment_loss, beta=1.0):
+def mean_flat(tensor: torch.Tensor, mask=None):
     """
-    Compute RVQ-VAE training loss as per MoMask paper.
+    Take the mean over all non-batch dimensions, optionally with masking.
     
-    Loss = L1(reconstruction) + beta * commitment_loss
+    Args:
+        tensor: (B, D, T) or (B, T, D) tensor
+        mask: (B, T) optional mask for valid frames (True = valid, False = padding)
+    
+    Returns:
+        Scalar mean loss
+    """
+    if mask is None:
+        return tensor.mean()
+    else:
+        # Ensure mask is correct shape
+        if tensor.dim() == 3:
+            # (B, D, T) -> need (B, 1, T) mask
+            if mask.dim() == 2:
+                mask = mask.unsqueeze(1)  # (B, T) -> (B, 1, T)
+            elif mask.dim() == 1:
+                mask = mask.unsqueeze(0).unsqueeze(0)  # (T,) -> (1, 1, T)
+        
+        # Compute masked mean
+        denom = mask.sum() * tensor.shape[1] if tensor.dim() == 3 else mask.sum()
+        loss = (tensor * mask).sum() / (denom + 1e-8)
+        return loss
+
+
+def compute_rvq_loss(reconstructed, target, commitment_loss, 
+                     lambda_global=1.5, lambda_commit=0.02, lambda_vel=2.0,
+                     mask=None, use_smooth_l1=True):
+    """
+    Compute multi-component RVQ-VAE training loss (SnapMoGen style).
+    
+    Loss = loss_rec + lambda_global * loss_global + lambda_commit * loss_commit + lambda_vel * loss_vel
     
     Args:
         reconstructed: (B, D_POSE, N) - reconstructed motion
         target: (B, D_POSE, N) - target motion
         commitment_loss: scalar - commitment loss from RVQ
-        beta: weight for commitment loss (default 1.0)
+        lambda_global: weight for global/root loss (default 1.5)
+        lambda_commit: weight for commitment loss (default 0.02, SnapMoGen style)
+        lambda_vel: weight for velocity loss (default 2.0)
+        mask: (B, N) optional mask for valid frames (True = valid, False = padding)
+        use_smooth_l1: whether to use SmoothL1Loss (default True)
     
     Returns:
         total_loss: scalar
-        recon_loss: scalar - reconstruction loss
+        loss_dict: dict with individual loss components
     """
-    # L1 reconstruction loss
-    recon_loss = F.l1_loss(reconstructed, target)
+    # Choose loss function
+    if use_smooth_l1:
+        loss_fn = F.smooth_l1_loss
+    else:
+        loss_fn = F.l1_loss
+    
+    # Reconstruction loss (full motion)
+    if mask is not None:
+        # Masked loss: only compute on valid frames
+        loss_rec = mean_flat(
+            loss_fn(reconstructed, target, reduction='none'),
+            mask=mask
+        )
+    else:
+        loss_rec = loss_fn(reconstructed, target)
+    
+    # Global loss (first 4 dims: root rotation velocity, root linear velocity X/Z, root height)
+    if mask is not None:
+        loss_global = mean_flat(
+            loss_fn(reconstructed[..., :4, :], target[..., :4, :], reduction='none'),
+            mask=mask
+        )
+    else:
+        loss_global = loss_fn(reconstructed[..., :4, :], target[..., :4, :])
+    
+    # Velocity loss (temporal consistency)
+    # Compute velocity: diff along time dimension (last dim)
+    if reconstructed.shape[-1] > 1:  # Has time dimension
+        pred_vel = reconstructed[..., 1:] - reconstructed[..., :-1]  # (B, D, N-1)
+        target_vel = target[..., 1:] - target[..., :-1]  # (B, D, N-1)
+        
+        # Use first 148 dims for velocity loss (SnapMoGen style, adjust if needed)
+        # Or use all dims if feature dim < 148
+        vel_dim = min(148, reconstructed.shape[1])
+        
+        if mask is not None:
+            # Adjust mask for velocity (one less frame)
+            vel_mask = mask[:, 1:]  # (B, N-1)
+            loss_vel = mean_flat(
+                loss_fn(pred_vel[..., :vel_dim, :], target_vel[..., :vel_dim, :], reduction='none'),
+                mask=vel_mask
+            )
+        else:
+            loss_vel = loss_fn(pred_vel[..., :vel_dim, :], target_vel[..., :vel_dim, :])
+    else:
+        loss_vel = torch.tensor(0.0, device=reconstructed.device)
     
     # Total loss
-    total_loss = recon_loss + beta * commitment_loss
+    total_loss = loss_rec + \
+                 lambda_global * loss_global + \
+                 lambda_commit * commitment_loss + \
+                 lambda_vel * loss_vel
     
-    return total_loss, recon_loss
+    loss_dict = {
+        'loss_rec': loss_rec.item() if isinstance(loss_rec, torch.Tensor) else loss_rec,
+        'loss_global': loss_global.item() if isinstance(loss_global, torch.Tensor) else loss_global,
+        'loss_vel': loss_vel.item() if isinstance(loss_vel, torch.Tensor) else loss_vel,
+        'loss_commit': commitment_loss.item() if isinstance(commitment_loss, torch.Tensor) else commitment_loss
+    }
+    
+    return total_loss, loss_dict
 
 def load_rvq_vae(checkpoint_path, device='cuda' if torch.cuda.is_available() else 'cpu'):
     """
