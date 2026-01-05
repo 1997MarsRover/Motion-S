@@ -1,0 +1,1096 @@
+#!/usr/bin/env python3
+"""
+Training script for the Masked Transformer (MoMask-style).
+
+This script:
+1. Loads a pre-trained RVQ-VAE
+2. Tokenizes all motion data using the RVQ-VAE
+3. Trains the MaskTransformer to predict masked tokens conditioned on text
+
+Usage:
+    python -m transformer.train_transformer \
+        --vq_path models/rvq_vae_best.pth \
+        --motion_dir data/motion-s_feats \
+        --metadata_dir dataset \
+        --batch_size 32 \
+        --epochs 500
+"""
+
+import os
+import sys
+import argparse
+import json
+import random
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from pathlib import Path
+from tqdm import tqdm
+from datetime import datetime
+import gc
+import wandb
+from functools import partial
+
+# Add parent directory to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from quantization.encoder_rvq_vae import RVQVAE, encode_motion_to_tokens
+from transformer.mask_transformer import MaskTransformer, lengths_to_mask
+from transformer.residual_transformer import ResidualTransformer
+from transformer.dataset import parse_metadata
+
+
+def set_seed(seed: int = 42):
+    """Set random seeds for reproducibility."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+class TokenizedMotionDataset(Dataset):
+    """
+    Dataset of pre-tokenized motion sequences with text captions.
+    Returns all RVQ layers (base + residual layers).
+    """
+    
+    def __init__(
+        self,
+        token_data: dict,
+        text_source: str = 'sentence',
+        max_token_len: int = 80,
+        min_token_len: int = 6,
+        return_all_layers: bool = True
+    ):
+        """
+        Args:
+            token_data: Dictionary mapping sentence_id -> {
+                'tokens': np.array (num_quantizers, n),
+                'sentence': str,
+                'gloss': str
+            }
+            text_source: 'sentence' or 'gloss'
+            max_token_len: Maximum token sequence length
+            min_token_len: Minimum token sequence length
+            return_all_layers: If True, return all layers; else only base layer
+        """
+        self.text_source = text_source
+        self.max_token_len = max_token_len
+        self.return_all_layers = return_all_layers
+        
+        # Filter by length
+        self.data = []
+        for sid, item in token_data.items():
+            tokens = item['tokens']
+            # Handle both formats: (num_quantizers, n) or (n,)
+            if len(tokens.shape) > 1:
+                token_len = tokens.shape[1]
+                num_quantizers = tokens.shape[0]
+            else:
+                token_len = len(tokens)
+                num_quantizers = 1
+                tokens = tokens[np.newaxis, :]  # Add quantizer dimension
+            
+            if min_token_len <= token_len <= max_token_len:
+                self.data.append({
+                    'id': sid,
+                    'tokens': tokens,  # (num_quantizers, n) - all layers
+                    'sentence': item['sentence'],
+                    'gloss': item['gloss'],
+                    'length': token_len,
+                    'num_quantizers': num_quantizers
+                })
+        
+        print(f"TokenizedMotionDataset: {len(self.data)} samples (filtered from {len(token_data)})")
+        if self.return_all_layers and len(self.data) > 0:
+            print(f"  Returning all {self.data[0]['num_quantizers']} layers per sample")
+        else:
+            print(f"  Returning only base layer")
+    
+    def __len__(self):
+        return len(self.data)
+    
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        
+        tokens = item['tokens'].copy()  # (num_quantizers, n)
+        text = item[self.text_source]
+        length = item['length']
+        
+        # Pad to max length for each layer
+        if tokens.shape[1] < self.max_token_len:
+            padding = np.zeros((tokens.shape[0], self.max_token_len - tokens.shape[1]), dtype=tokens.dtype)
+            tokens = np.concatenate([tokens, padding], axis=1)
+        else:
+            tokens = tokens[:, :self.max_token_len]
+            length = self.max_token_len
+        
+        # Convert to torch tensors
+        tokens_torch = torch.from_numpy(tokens).long()  # (num_quantizers, max_token_len)
+        
+        if self.return_all_layers:
+            return text, tokens_torch, length
+        else:
+            # Return only base layer for backward compatibility
+            return text, tokens_torch[0], length
+
+
+def collate_fn(batch, return_all_layers=True):
+    """Collate function for DataLoader."""
+    texts, tokens, lengths = zip(*batch)
+    lengths = torch.tensor(lengths, dtype=torch.long)
+    
+    if return_all_layers and len(tokens[0].shape) > 1:
+        # Multi-layer tokens: (num_quantizers, seq_len)
+        # Stack to (B, num_quantizers, seq_len)
+        tokens = torch.stack(tokens, dim=0)
+    else:
+        # Single layer tokens: (seq_len,)
+        # Stack to (B, seq_len)
+        tokens = torch.stack(tokens, dim=0)
+    
+    return list(texts), tokens, lengths
+
+
+def tokenize_all_motions(
+    vq_model: RVQVAE,
+    motion_dir: str,
+    metadata_dir: str,
+    mean: np.ndarray,
+    std: np.ndarray,
+    device: str = 'cuda',
+    cache_path: str = None
+) -> dict:
+    """
+    Tokenize all motion files using the RVQ-VAE.
+    
+    Returns:
+        Dictionary mapping sentence_id -> {
+            'tokens': np.array (num_quantizers, n),
+            'sentence': str,
+            'gloss': str
+        }
+    """
+    # Check cache first
+    if cache_path and os.path.exists(cache_path):
+        print(f"Loading tokenized data from cache: {cache_path}")
+        return np.load(cache_path, allow_pickle=True).item()
+    
+    motion_dir = Path(motion_dir)
+    metadata_dir = Path(metadata_dir)
+    
+    vq_model.eval()
+    vq_model.to(device)
+    
+    token_data = {}
+    motion_files = list(motion_dir.glob("*.npy"))
+    
+    print(f"Tokenizing {len(motion_files)} motion files...")
+    
+    for motion_file in tqdm(motion_files, desc="Tokenizing"):
+        sid = motion_file.stem
+        metadata_path = metadata_dir / sid / "metadata.txt"
+        
+        if not metadata_path.exists():
+            continue
+        
+        try:
+            # Load motion
+            motion = np.load(motion_file).astype(np.float32)
+            
+            # Normalize
+            motion = (motion - mean) / std
+            
+            # Tokenize
+            tokens = encode_motion_to_tokens(motion, vq_model, device)
+            tokens = np.stack(tokens, axis=0)  # (num_quantizers, n)
+            
+            # Load metadata
+            metadata = parse_metadata(str(metadata_path))
+            
+            token_data[sid] = {
+                'tokens': tokens,
+                'sentence': metadata['sentence'],
+                'gloss': metadata['gloss']
+            }
+        except Exception as e:
+            print(f"Warning: Failed to process {sid}: {e}")
+            continue
+    
+    # Save cache
+    if cache_path:
+        cache_dir = Path(cache_path).parent
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        np.save(cache_path, token_data)
+        print(f"Saved tokenized data to cache: {cache_path}")
+    
+    return token_data
+
+
+def train_epoch(
+    base_model: MaskTransformer,
+    dataloader: DataLoader,
+    base_optimizer: torch.optim.Optimizer,
+    base_scheduler,
+    device: str,
+    epoch: int,
+    writer: SummaryWriter = None,
+    residual_model: Optional[ResidualTransformer] = None,
+    residual_optimizer: Optional[torch.optim.Optimizer] = None,
+    residual_scheduler = None,
+    vq_model: Optional[RVQVAE] = None,
+    train_residual: bool = False,
+    residual_prob: float = 0.5
+) -> dict:
+    """
+    Train for one epoch.
+    
+    Args:
+        base_model: MaskTransformer for base layer
+        dataloader: Training dataloader
+        base_optimizer: Optimizer for base transformer
+        base_scheduler: Scheduler for base transformer
+        device: Device to run on
+        epoch: Current epoch
+        writer: TensorBoard writer
+        residual_model: ResidualTransformer for residual layers (optional)
+        residual_optimizer: Optimizer for residual transformer (optional)
+        residual_scheduler: Scheduler for residual transformer (optional)
+        vq_model: RVQ-VAE model (needed for residual transformer)
+        train_residual: Whether to train residual transformer
+        residual_prob: Probability of training residual transformer per batch
+    """
+    base_model.train()
+    if residual_model is not None:
+        residual_model.train()
+    
+    total_loss = 0
+    total_acc = 0
+    total_res_loss = 0
+    total_res_acc = 0
+    num_batches = 0
+    num_res_batches = 0
+    
+    pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
+    
+    for batch_idx, (texts, tokens, lengths) in enumerate(pbar):
+        tokens = tokens.to(device)
+        lengths = lengths.to(device)
+        
+        # Handle multi-layer tokens: (B, num_quantizers, seq_len) or (B, seq_len)
+        if len(tokens.shape) == 3:
+            # Multi-layer: extract base layer
+            base_tokens = tokens[:, 0, :]  # (B, seq_len)
+            all_layer_tokens = [tokens[:, i, :] for i in range(tokens.shape[1])]
+        else:
+            # Single layer (backward compatibility)
+            base_tokens = tokens
+            all_layer_tokens = [tokens]
+        
+        # Train base transformer
+        base_optimizer.zero_grad()
+        
+        base_loss, pred_ids, acc = base_model(base_tokens, texts, lengths)
+        
+        base_loss.backward()
+        torch.nn.utils.clip_grad_norm_(base_model.parameters_wo_clip(), 1.0)
+        base_optimizer.step()
+        
+        total_loss += base_loss.item()
+        total_acc += acc
+        num_batches += 1
+        
+        # Train residual transformer (if enabled and model available)
+        res_loss_val = 0.0
+        res_acc_val = 0.0
+        if train_residual and residual_model is not None and vq_model is not None:
+            # Randomly decide whether to train residual this batch
+            if random.random() < residual_prob:
+                residual_optimizer.zero_grad()
+                
+                # Randomly select a residual layer to train (1 to num_quantizers-1)
+                num_quantizers = len(all_layer_tokens)
+                layer_idx = random.randint(1, num_quantizers - 1)
+                
+                # Previous layers (0 to layer_idx-1)
+                prev_layer_tokens = all_layer_tokens[:layer_idx]
+                # Target layer
+                target_tokens = all_layer_tokens[layer_idx]
+                
+                # Forward pass
+                res_loss, res_pred_ids, res_acc = residual_model(
+                    prev_layer_tokens=prev_layer_tokens,
+                    target_tokens=target_tokens,
+                    layer_idx=layer_idx,
+                    texts=texts,
+                    m_lens=lengths,
+                    vq_model=vq_model
+                )
+                
+                res_loss.backward()
+                torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
+                residual_optimizer.step()
+                
+                total_res_loss += res_loss.item()
+                total_res_acc += res_acc
+                num_res_batches += 1
+                res_loss_val = res_loss.item()
+                res_acc_val = res_acc
+        
+        # Update progress bar
+        pbar.set_postfix({
+            'loss': f'{base_loss.item():.4f}',
+            'acc': f'{acc:.4f}',
+            'res_loss': f'{res_loss_val:.4f}' if res_loss_val > 0 else 'N/A',
+            'res_acc': f'{res_acc_val:.4f}' if res_acc_val > 0 else 'N/A'
+        })
+        
+        # Log batch metrics to wandb
+        if batch_idx % 10 == 0:
+            log_dict = {
+                'batch_loss': base_loss.item(),
+                'batch_acc': acc,
+                'learning_rate': base_optimizer.param_groups[0]['lr'],
+                'epoch': epoch,
+                'batch': batch_idx
+            }
+            if res_loss_val > 0:
+                log_dict.update({
+                    'batch_res_loss': res_loss_val,
+                    'batch_res_acc': res_acc_val,
+                    'res_learning_rate': residual_optimizer.param_groups[0]['lr'] if residual_optimizer else 0
+                })
+            wandb.log(log_dict)
+    
+    # Step schedulers
+    if base_scheduler is not None:
+        base_scheduler.step()
+    if residual_scheduler is not None:
+        residual_scheduler.step()
+    
+    # Compute averages
+    avg_loss = total_loss / num_batches
+    avg_acc = total_acc / num_batches
+    
+    metrics = {
+        'loss': avg_loss,
+        'accuracy': avg_acc
+    }
+    
+    if num_res_batches > 0:
+        avg_res_loss = total_res_loss / num_res_batches
+        avg_res_acc = total_res_acc / num_res_batches
+        metrics['residual_loss'] = avg_res_loss
+        metrics['residual_accuracy'] = avg_res_acc
+    
+    # Log to TensorBoard
+    if writer:
+        writer.add_scalar('train/loss', avg_loss, epoch)
+        writer.add_scalar('train/accuracy', avg_acc, epoch)
+        writer.add_scalar('train/lr', base_optimizer.param_groups[0]['lr'], epoch)
+        if num_res_batches > 0:
+            writer.add_scalar('train/residual_loss', avg_res_loss, epoch)
+            writer.add_scalar('train/residual_accuracy', avg_res_acc, epoch)
+    
+    # Log epoch metrics to wandb
+    log_dict = {
+        'train_loss': avg_loss,
+        'train_acc': avg_acc,
+        'epoch': epoch
+    }
+    if num_res_batches > 0:
+        log_dict.update({
+            'train_res_loss': avg_res_loss,
+            'train_res_acc': avg_res_acc
+        })
+    wandb.log(log_dict)
+    
+    return metrics
+
+
+@torch.no_grad()
+def validate(
+    model: MaskTransformer,
+    dataloader: DataLoader,
+    device: str,
+    epoch: int,
+    writer: SummaryWriter = None,
+    vq_model = None,
+    mean: np.ndarray = None,
+    std: np.ndarray = None,
+    generate_motions: bool = False,
+    num_generation_samples: int = 10
+) -> dict:
+    """
+    Validate the model.
+    
+    Args:
+        model: MaskTransformer model
+        dataloader: Validation dataloader
+        device: Device to run on
+        epoch: Current epoch
+        writer: TensorBoard writer
+        vq_model: RVQ-VAE model (for motion generation if generate_motions=True)
+        mean: Normalization mean (for motion generation)
+        std: Normalization std (for motion generation)
+        generate_motions: Whether to generate actual motions for evaluation
+        num_generation_samples: Number of samples to generate for motion metrics
+    """
+    model.eval()
+    
+    total_loss = 0
+    total_acc = 0
+    num_batches = 0
+    
+    # Motion-level metrics (if generating)
+    motion_mse_list = []
+    motion_mae_list = []
+    
+    for batch_idx, (texts, tokens, lengths) in enumerate(tqdm(dataloader, desc="Validating")):
+        tokens = tokens.to(device)
+        lengths = lengths.to(device)
+        
+        # Handle multi-layer tokens: (B, num_quantizers, seq_len) or (B, seq_len)
+        if len(tokens.shape) == 3:
+            # Multi-layer: extract base layer for validation
+            base_tokens = tokens[:, 0, :]  # (B, seq_len)
+        else:
+            # Single layer (backward compatibility)
+            base_tokens = tokens
+        
+        # Token-level metrics (on base layer)
+        loss, pred_ids, acc = model(base_tokens, texts, lengths)
+        
+        total_loss += loss.item()
+        total_acc += acc
+        num_batches += 1
+        
+        # Motion-level metrics (on subset of batches)
+        if generate_motions and vq_model is not None and mean is not None and std is not None:
+            if batch_idx < num_generation_samples:
+                try:
+                    # Generate motions
+                    gen_tokens = model.generate(
+                        texts=texts,
+                        m_lens=lengths,
+                        timesteps=10,
+                        cond_scale=4.0,
+                        temperature=1.0
+                    )
+                    
+                    # Decode generated tokens to motion
+                    gen_tokens = torch.clamp(gen_tokens, min=0)
+                    gen_tokens_list = [gen_tokens]  # Only base layer for now
+                    
+                    # Decode using VQ model
+                    vq_model.eval()
+                    gen_quantized = vq_model.rvq.quantize_from_tokens(gen_tokens_list)
+                    gen_motions = vq_model.decoder(gen_quantized)  # (B, D, N)
+                    gen_motions = gen_motions.permute(0, 2, 1).cpu().numpy()  # (B, N, D)
+                    
+                    # Decode ground truth tokens
+                    # Handle multi-layer tokens: (B, num_quantizers, seq_len) or (B, seq_len)
+                    if len(tokens.shape) == 3:
+                        # Multi-layer: use all layers
+                        gt_tokens_list = [tokens[:, i, :] for i in range(tokens.shape[1])]
+                    else:
+                        # Single layer (backward compatibility)
+                        gt_tokens_list = [tokens]
+                    
+                    gt_quantized = vq_model.rvq.quantize_from_tokens(gt_tokens_list)
+                    gt_motions = vq_model.decoder(gt_quantized)  # (B, D, N)
+                    gt_motions = gt_motions.permute(0, 2, 1).cpu().numpy()  # (B, N, D)
+                    
+                    # Denormalize
+                    gen_motions = gen_motions * std + mean
+                    gt_motions = gt_motions * std + mean
+                    
+                    # Compute metrics on valid frames only
+                    for i in range(len(texts)):
+                        valid_len = lengths[i].item() * vq_model.downsampling_ratio
+                        gen_motion = gen_motions[i, :valid_len]
+                        gt_motion = gt_motions[i, :valid_len]
+                        
+                        # MSE and MAE
+                        mse = np.mean((gen_motion - gt_motion) ** 2)
+                        mae = np.mean(np.abs(gen_motion - gt_motion))
+                        
+                        motion_mse_list.append(mse)
+                        motion_mae_list.append(mae)
+                
+                except Exception as e:
+                    print(f"Warning: Motion generation failed for batch {batch_idx}: {e}")
+                    continue
+    
+    avg_loss = total_loss / num_batches
+    avg_acc = total_acc / num_batches
+    
+    metrics = {
+        'loss': avg_loss,
+        'accuracy': avg_acc
+    }
+    
+    # Add motion-level metrics if available
+    if motion_mse_list:
+        metrics['motion_mse'] = np.mean(motion_mse_list)
+        metrics['motion_mae'] = np.mean(motion_mae_list)
+        metrics['motion_rmse'] = np.sqrt(metrics['motion_mse'])
+    
+    if writer:
+        writer.add_scalar('val/loss', avg_loss, epoch)
+        writer.add_scalar('val/accuracy', avg_acc, epoch)
+        if 'motion_mse' in metrics:
+            writer.add_scalar('val/motion_mse', metrics['motion_mse'], epoch)
+            writer.add_scalar('val/motion_mae', metrics['motion_mae'], epoch)
+            writer.add_scalar('val/motion_rmse', metrics['motion_rmse'], epoch)
+    
+    # Log validation metrics to wandb
+    log_dict = {
+        'val_loss': avg_loss,
+        'val_acc': avg_acc,
+        'epoch': epoch
+    }
+    if 'motion_mse' in metrics:
+        log_dict.update({
+            'val_motion_mse': metrics['motion_mse'],
+            'val_motion_mae': metrics['motion_mae'],
+            'val_motion_rmse': metrics['motion_rmse']
+        })
+    wandb.log(log_dict)
+    
+    return metrics
+
+
+def save_checkpoint(
+    model: MaskTransformer,
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    metrics: dict,
+    save_path: str,
+    residual_model: Optional[ResidualTransformer] = None,
+    residual_optimizer: Optional[torch.optim.Optimizer] = None
+):
+    """Save model checkpoint."""
+    checkpoint = {
+        'epoch': epoch,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'metrics': metrics
+    }
+    if residual_model is not None:
+        checkpoint['residual_model_state_dict'] = residual_model.state_dict()
+    if residual_optimizer is not None:
+        checkpoint['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+    torch.save(checkpoint, save_path)
+    print(f"Saved checkpoint to {save_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train Masked Transformer for sign language motion generation")
+    
+    # Data paths
+    parser.add_argument("--vq_path", type=str, default="models/rvq_vae_best.pth",
+                        help="Path to trained RVQ-VAE checkpoint")
+    parser.add_argument("--motion_dir", type=str, default="data/motion-s_feats",
+                        help="Directory containing motion .npy files")
+    parser.add_argument("--metadata_dir", type=str, default="dataset",
+                        help="Directory containing metadata subdirectories")
+    parser.add_argument("--norm_path", type=str, default="data/motion-s_feats/normalization.npz",
+                        help="Path to normalization stats (mean, std)")
+    parser.add_argument("--cache_dir", type=str, default="data/tokenized_cache",
+                        help="Directory to cache tokenized motions")
+    
+    # Model parameters
+    parser.add_argument("--latent_dim", type=int, default=384,
+                        help="Transformer latent dimension")
+    parser.add_argument("--ff_size", type=int, default=1024,
+                        help="Feedforward dimension")
+    parser.add_argument("--num_layers", type=int, default=8,
+                        help="Number of transformer layers")
+    parser.add_argument("--num_heads", type=int, default=6,
+                        help="Number of attention heads")
+    parser.add_argument("--dropout", type=float, default=0.1,
+                        help="Dropout probability")
+    parser.add_argument("--cond_drop_prob", type=float, default=0.1,
+                        help="Probability of dropping text condition (for CFG)")
+    parser.add_argument("--clip_version", type=str, default="ViT-B/32",
+                        help="CLIP model version")
+    
+    # Training parameters
+    parser.add_argument("--batch_size", type=int, default=32,
+                        help="Training batch size")
+    parser.add_argument("--epochs", type=int, default=500,
+                        help="Number of training epochs")
+    parser.add_argument("--lr", type=float, default=1e-4,
+                        help="Learning rate")
+    parser.add_argument("--weight_decay", type=float, default=0.01,
+                        help="Weight decay")
+    parser.add_argument("--warmup_epochs", type=int, default=10,
+                        help="Number of warmup epochs")
+    parser.add_argument("--train_split", type=float, default=0.8,
+                        help="Fraction of data for training")
+    parser.add_argument("--val_split", type=float, default=0.1,
+                        help="Fraction of data for validation")
+    parser.add_argument("--text_source", type=str, default="sentence",
+                        choices=["sentence", "gloss"],
+                        help="Text source for conditioning")
+    parser.add_argument("--max_token_len", type=int, default=200,
+                        help="Maximum token sequence length")
+    parser.add_argument("--min_token_len", type=int, default=6,
+                        help="Minimum token sequence length")
+    
+    # Output
+    parser.add_argument("--output_dir", type=str, default="transformer_checkpoints",
+                        help="Output directory for checkpoints")
+    parser.add_argument("--save_every", type=int, default=10,
+                        help="Save checkpoint every N epochs")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="Random seed")
+    parser.add_argument("--num_workers", type=int, default=4,
+                        help="Number of dataloader workers")
+    parser.add_argument("--validate_with_motions", action="store_true",
+                        help="Generate actual motions during validation (slower but more informative)")
+    parser.add_argument("--val_motion_samples", type=int, default=10,
+                        help="Number of batches to generate motions for during validation")
+    
+    # Residual Transformer parameters
+    parser.add_argument("--train_residual", action="store_true",
+                        help="Train residual transformer for hierarchical generation")
+    parser.add_argument("--res_lr", type=float, default=1e-4,
+                        help="Learning rate for residual transformer")
+    parser.add_argument("--res_weight_decay", type=float, default=0.01,
+                        help="Weight decay for residual transformer")
+    parser.add_argument("--res_prob", type=float, default=0.5,
+                        help="Probability of training residual transformer per batch")
+    parser.add_argument("--res_share_weight", action="store_true",
+                        help="Share weights across residual layers")
+    parser.add_argument("--res_latent_dim", type=int, default=384,
+                        help="Latent dimension for residual transformer")
+    parser.add_argument("--res_ff_size", type=int, default=1024,
+                        help="Feedforward size for residual transformer")
+    parser.add_argument("--res_num_layers", type=int, default=8,
+                        help="Number of layers for residual transformer")
+    parser.add_argument("--res_num_heads", type=int, default=6,
+                        help="Number of attention heads for residual transformer")
+    
+    args = parser.parse_args()
+    
+    # Set seed
+    set_seed(args.seed)
+    
+    # Device
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Using device: {device}")
+    
+    # Create output directory
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Save args
+    with open(output_dir / "args.json", 'w') as f:
+        json.dump(vars(args), f, indent=2)
+    
+    # Initialize wandb
+    wandb.init(
+        project="Motion-S-Transformer",
+        config=vars(args)
+    )
+    print("Weights & Biases initialized")
+    
+    # ==================================================
+    # 1. Load RVQ-VAE
+    # ==================================================
+    print("\n" + "="*50)
+    print("Loading RVQ-VAE model...")
+    print("="*50)
+    
+    vq_checkpoint = torch.load(args.vq_path, map_location=device)
+    
+    # Get model config from checkpoint
+    vq_config = vq_checkpoint.get('model_config', {})
+    
+    # Try to infer input_dim from state_dict if not in config
+    state_dict_key = 'model_state_dict' if 'model_state_dict' in vq_checkpoint else 'state_dict'
+    state_dict = vq_checkpoint[state_dict_key]
+    
+    # Infer input_dim from encoder.encoder.0.weight which has shape [hidden_dim, input_dim, kernel_size]
+    if 'input_dim' not in vq_config:
+        if 'encoder.encoder.0.weight' in state_dict:
+            input_dim = state_dict['encoder.encoder.0.weight'].shape[1]
+            print(f"Inferred input_dim from checkpoint: {input_dim}")
+        else:
+            input_dim = 668  # Correct default for motion-s_feats
+    else:
+        input_dim = vq_config['input_dim']
+        
+    latent_dim_vq = vq_config.get('latent_dim', 256)
+    num_embeddings = vq_config.get('num_embeddings', 512)
+    num_quantizers = vq_config.get('num_quantizers', 6)
+    downsampling_ratio = vq_config.get('downsampling_ratio', 4)
+    
+    print(f"VQ Config: input_dim={input_dim}, latent_dim={latent_dim_vq}, "
+          f"num_embeddings={num_embeddings}, num_quantizers={num_quantizers}")
+    
+    vq_model = RVQVAE(
+        input_dim=input_dim,
+        output_dim=input_dim,
+        latent_dim=latent_dim_vq,
+        downsampling_ratio=downsampling_ratio,
+        num_quantizers=num_quantizers,
+        num_embeddings=num_embeddings
+    )
+    
+    # Load state dict
+    vq_model.load_state_dict(state_dict)
+    vq_model.to(device)
+    vq_model.eval()
+    print("RVQ-VAE loaded successfully!")
+    
+    # ==================================================
+    # 2. Load normalization stats
+    # ==================================================
+    if os.path.exists(args.norm_path):
+        norm_data = np.load(args.norm_path)
+        mean = norm_data['mean']
+        std = norm_data['std']
+        print(f"Loaded normalization from {args.norm_path}")
+    else:
+        # Compute from data
+        print("Computing normalization stats...")
+        motion_dir = Path(args.motion_dir)
+        all_features = []
+        for f in tqdm(list(motion_dir.glob("*.npy"))[:1000], desc="Loading for stats"):
+            all_features.append(np.load(f))
+        all_features = np.concatenate(all_features, axis=0)
+        mean = all_features.mean(axis=0)
+        std = all_features.std(axis=0)
+        std = np.where(std < 1e-8, 1.0, std)
+        del all_features
+        gc.collect()
+        
+        # Save
+        np.savez(args.norm_path, mean=mean, std=std)
+        print(f"Saved normalization to {args.norm_path}")
+    
+    # ==================================================
+    # 3. Tokenize all motions
+    # ==================================================
+    print("\n" + "="*50)
+    print("Tokenizing motion data...")
+    print("="*50)
+    
+    cache_path = os.path.join(args.cache_dir, "tokenized_motions.npy")
+    token_data = tokenize_all_motions(
+        vq_model=vq_model,
+        motion_dir=args.motion_dir,
+        metadata_dir=args.metadata_dir,
+        mean=mean,
+        std=std,
+        device=device,
+        cache_path=cache_path
+    )
+    
+    print(f"Tokenized {len(token_data)} motion sequences")
+    
+    # Keep VQ model in memory if we want motion generation during validation OR training residual transformer
+    keep_vq_model = args.validate_with_motions or args.train_residual
+    if not keep_vq_model:
+        print("Clearing VQ model from memory (not needed for validation or residual training)...")
+        del vq_model
+        torch.cuda.empty_cache()
+        gc.collect()
+        vq_model_for_training = None
+    else:
+        if args.train_residual:
+            print("Keeping VQ model in memory for residual transformer training...")
+        if args.validate_with_motions:
+            print("Keeping VQ model in memory for motion generation during validation...")
+        vq_model.eval()  # Set to eval mode
+        vq_model_for_training = vq_model
+    
+    # ==================================================
+    # 4. Create datasets
+    # ==================================================
+    print("\n" + "="*50)
+    print("Creating datasets...")
+    print("="*50)
+    
+    # Split data into train, val, and test
+    all_ids = list(token_data.keys())
+    random.shuffle(all_ids)
+    
+    num_total = len(all_ids)
+    num_train = int(num_total * args.train_split)
+    num_val = int(num_total * args.val_split)
+    
+    train_ids = all_ids[:num_train]
+    val_ids = all_ids[num_train:num_train + num_val]
+    test_ids = all_ids[num_train + num_val:]
+    
+    # Save split IDs
+    split_dir = output_dir / "splits"
+    split_dir.mkdir(exist_ok=True)
+    with open(split_dir / "train.txt", 'w') as f:
+        f.write('\n'.join(train_ids))
+    with open(split_dir / "val.txt", 'w') as f:
+        f.write('\n'.join(val_ids))
+    with open(split_dir / "test.txt", 'w') as f:
+        f.write('\n'.join(test_ids))
+    
+    print(f"Dataset split: {len(train_ids)} train, {len(val_ids)} val, {len(test_ids)} test")
+    
+    train_data = {k: token_data[k] for k in train_ids}
+    val_data = {k: token_data[k] for k in val_ids}
+    # Test data is not used during training but is saved in the split file
+    
+    # Determine if we need all layers (for residual transformer training)
+    return_all_layers = args.train_residual
+    
+    train_dataset = TokenizedMotionDataset(
+        train_data,
+        text_source=args.text_source,
+        max_token_len=args.max_token_len,
+        min_token_len=args.min_token_len,
+        return_all_layers=return_all_layers
+    )
+    
+    val_dataset = TokenizedMotionDataset(
+        val_data,
+        text_source=args.text_source,
+        max_token_len=args.max_token_len,
+        min_token_len=args.min_token_len,
+        return_all_layers=return_all_layers
+    )
+    
+    print(f"After filtering by length ({args.min_token_len}-{args.max_token_len} tokens):")
+    print(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
+    
+    # Create collate function that can be pickled for multiprocessing
+    # Use functools.partial instead of lambda to avoid pickling errors
+    train_collate_fn = partial(collate_fn, return_all_layers=return_all_layers)
+    val_collate_fn = partial(collate_fn, return_all_layers=return_all_layers)
+    
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        collate_fn=train_collate_fn,
+        pin_memory=True,
+        drop_last=True
+    )
+    
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=val_collate_fn,
+        pin_memory=True
+    )
+    
+    # ==================================================
+    # 5. Create MaskTransformer
+    # ==================================================
+    print("\n" + "="*50)
+    print("Creating MaskTransformer...")
+    print("="*50)
+    
+    model = MaskTransformer(
+        num_tokens=num_embeddings,
+        code_dim=latent_dim_vq,
+        latent_dim=args.latent_dim,
+        ff_size=args.ff_size,
+        num_layers=args.num_layers,
+        num_heads=args.num_heads,
+        dropout=args.dropout,
+        clip_dim=512,
+        clip_version=args.clip_version,
+        cond_drop_prob=args.cond_drop_prob,
+        device=device,
+        max_seq_len=args.max_token_len
+    ).to(device)
+    
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters_wo_clip())
+    print(f"Total parameters: {total_params:,}")
+    print(f"Trainable parameters: {trainable_params:,}")
+    
+    # ==================================================
+    # 5b. Create ResidualTransformer (if enabled)
+    # ==================================================
+    residual_model = None
+    residual_optimizer = None
+    residual_scheduler = None
+    
+    if args.train_residual:
+        print("\n" + "="*50)
+        print("Creating ResidualTransformer...")
+        print("="*50)
+        
+        if vq_model_for_training is None:
+            raise ValueError("VQ model must be kept in memory for residual transformer training. "
+                           "Set --validate_with_motions or ensure VQ model is available.")
+        
+        residual_model = ResidualTransformer(
+            num_tokens=num_embeddings,
+            code_dim=latent_dim_vq,
+            num_quantizers=num_quantizers,
+            latent_dim=args.res_latent_dim,
+            ff_size=args.res_ff_size,
+            num_layers=args.res_num_layers,
+            num_heads=args.res_num_heads,
+            dropout=args.dropout,
+            clip_dim=512,
+            clip_version=args.clip_version,
+            cond_drop_prob=args.cond_drop_prob,
+            device=device,
+            max_seq_len=args.max_token_len,
+            share_weight=args.res_share_weight
+        ).to(device)
+        
+        # Count parameters
+        res_total_params = sum(p.numel() for p in residual_model.parameters())
+        res_trainable_params = sum(p.numel() for p in residual_model.parameters_wo_clip())
+        print(f"ResidualTransformer parameters: {res_total_params:,}")
+        print(f"ResidualTransformer trainable parameters: {res_trainable_params:,}")
+    
+    # ==================================================
+    # 6. Setup optimizer and scheduler
+    # ==================================================
+    optimizer = torch.optim.AdamW(
+        model.parameters_wo_clip(),
+        lr=args.lr,
+        weight_decay=args.weight_decay
+    )
+    
+    # Warmup + cosine decay
+    def lr_lambda(epoch):
+        if epoch < args.warmup_epochs:
+            return epoch / args.warmup_epochs
+        else:
+            progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+            return 0.5 * (1 + np.cos(np.pi * progress))
+    
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    
+    # Residual transformer optimizer and scheduler
+    if residual_model is not None:
+        residual_optimizer = torch.optim.AdamW(
+            residual_model.parameters_wo_clip(),
+            lr=args.res_lr,
+            weight_decay=args.res_weight_decay
+        )
+        
+        def res_lr_lambda(epoch):
+            if epoch < args.warmup_epochs:
+                return epoch / args.warmup_epochs
+            else:
+                progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+                return 0.5 * (1 + np.cos(np.pi * progress))
+        
+        residual_scheduler = torch.optim.lr_scheduler.LambdaLR(residual_optimizer, res_lr_lambda)
+    
+    # TensorBoard
+    writer = SummaryWriter(output_dir / "logs")
+    
+    # ==================================================
+    # 7. Training loop
+    # ==================================================
+    print("\n" + "="*50)
+    print("Starting training...")
+    print("="*50)
+    
+    best_val_loss = float('inf')
+    
+    for epoch in range(1, args.epochs + 1):
+        # Train
+        train_metrics = train_epoch(
+            base_model=model,
+            dataloader=train_loader,
+            base_optimizer=optimizer,
+            base_scheduler=scheduler,
+            device=device,
+            epoch=epoch,
+            writer=writer,
+            residual_model=residual_model,
+            residual_optimizer=residual_optimizer,
+            residual_scheduler=residual_scheduler,
+            vq_model=vq_model_for_training,
+            train_residual=args.train_residual,
+            residual_prob=args.res_prob
+        )
+        
+        # Validate
+        val_metrics = validate(
+            model, val_loader, device, epoch, writer,
+            vq_model=vq_model_for_training if keep_vq_model else None,
+            mean=mean if keep_vq_model else None,
+            std=std if keep_vq_model else None,
+            generate_motions=args.validate_with_motions,
+            num_generation_samples=args.val_motion_samples
+        )
+        
+        print(f"\nEpoch {epoch}/{args.epochs}")
+        print(f"  Train - Loss: {train_metrics['loss']:.4f}, Acc: {train_metrics['accuracy']:.4f}")
+        if 'residual_loss' in train_metrics:
+            print(f"  Train (Res) - Loss: {train_metrics['residual_loss']:.4f}, Acc: {train_metrics['residual_accuracy']:.4f}")
+        print(f"  Val   - Loss: {val_metrics['loss']:.4f}, Acc: {val_metrics['accuracy']:.4f}")
+        
+        # Save checkpoint
+        if epoch % args.save_every == 0:
+            checkpoint_data = {
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'metrics': {'train': train_metrics, 'val': val_metrics}
+            }
+            if residual_model is not None:
+                checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
+                checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+            
+            torch.save(checkpoint_data, str(output_dir / f"checkpoint_epoch_{epoch}.pth"))
+            print(f"  Saved checkpoint to checkpoint_epoch_{epoch}.pth")
+        
+        # Save best model
+        if val_metrics['loss'] < best_val_loss:
+            best_val_loss = val_metrics['loss']
+            checkpoint_data = {
+                'epoch': epoch,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'metrics': {'train': train_metrics, 'val': val_metrics}
+            }
+            if residual_model is not None:
+                checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
+                checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+            
+            torch.save(checkpoint_data, str(output_dir / "best_model.pth"))
+            print(f"  New best model saved! (val_loss: {best_val_loss:.4f})")
+    
+    # Save final model
+    checkpoint_data = {
+        'epoch': args.epochs,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'metrics': {'train': train_metrics, 'val': val_metrics}
+    }
+    if residual_model is not None:
+        checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
+        checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+    
+    torch.save(checkpoint_data, str(output_dir / "final_model.pth"))
+    
+    writer.close()
+    wandb.finish()
+    print("\nTraining complete!")
+
+
+if __name__ == "__main__":
+    main()
+

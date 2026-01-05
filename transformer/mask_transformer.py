@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""
+Masked Transformer for Sign Language Motion Generation.
+Based on MoMask paper: Generative Masked Modeling of 3D Human Motions.
+
+This transformer learns to predict masked motion tokens conditioned on text.
+Uses BERT-style masked language modeling with cosine noise schedule.
+"""
+
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+from typing import Optional, Tuple, List
+from transformer.text_encoder import CLIPTextEncoder, TextProjector
+
+
+def cosine_schedule(t: torch.Tensor) -> torch.Tensor:
+    """
+    Cosine noise schedule for masking.
+    Returns mask probability at timestep t (0 to 1).
+    """
+    return torch.cos(t * math.pi / 2)
+
+
+def uniform(shape, device):
+    """Sample uniform random values in [0, 1)."""
+    return torch.zeros(shape, device=device).float().uniform_(0, 1)
+
+
+def top_k(logits: torch.Tensor, thres: float = 0.9, dim: int = -1) -> torch.Tensor:
+    """
+    Filter logits to keep only top-k values.
+    """
+    k = max(1, int((1 - thres) * logits.shape[dim]))
+    val, ind = logits.topk(k, dim=dim)
+    probs = torch.full_like(logits, float('-inf'))
+    probs.scatter_(dim, ind, val)
+    return probs
+
+
+def gumbel_sample(logits: torch.Tensor, temperature: float = 1.0, dim: int = -1) -> torch.Tensor:
+    """
+    Gumbel-softmax sampling.
+    """
+    return ((logits / max(temperature, 1e-10)) + gumbel_noise(logits)).argmax(dim=dim)
+
+
+def gumbel_noise(t: torch.Tensor) -> torch.Tensor:
+    """Generate Gumbel noise."""
+    noise = torch.zeros_like(t).uniform_(0, 1)
+    return -torch.log(-torch.log(noise.clamp(1e-20)).clamp(1e-20))
+
+
+def lengths_to_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
+    """
+    Convert sequence lengths to boolean mask.
+    
+    Args:
+        lengths: (B,) tensor of sequence lengths
+        max_len: Maximum sequence length
+        
+    Returns:
+        mask: (B, max_len) boolean tensor (True = valid, False = padding)
+    """
+    device = lengths.device
+    mask = torch.arange(max_len, device=device).expand(len(lengths), max_len) < lengths.unsqueeze(1)
+    return mask
+
+
+class PositionalEncoding(nn.Module):
+    """
+    Sinusoidal positional encoding.
+    """
+    
+    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 1000):
+        super().__init__()
+        self.dropout = nn.Dropout(p=dropout)
+        
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        pe = pe.unsqueeze(0).transpose(0, 1)  # (max_len, 1, d_model)
+        
+        self.register_buffer('pe', pe)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (seq_len, batch, d_model)
+        """
+        x = x + self.pe[:x.shape[0], :]
+        return self.dropout(x)
+
+
+class InputProcess(nn.Module):
+    """Process token embeddings for transformer input."""
+    
+    def __init__(self, code_dim: int, latent_dim: int):
+        super().__init__()
+        self.embedding = nn.Linear(code_dim, latent_dim)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (B, seq_len, code_dim)
+        Returns:
+            (seq_len, B, latent_dim)
+        """
+        x = self.embedding(x)
+        x = x.permute(1, 0, 2)  # (seq_len, B, latent_dim)
+        return x
+
+
+class OutputProcess(nn.Module):
+    """Process transformer output to logits."""
+    
+    def __init__(self, latent_dim: int, num_tokens: int):
+        super().__init__()
+        self.dense = nn.Linear(latent_dim, latent_dim)
+        self.ln = nn.LayerNorm(latent_dim)
+        self.output = nn.Linear(latent_dim, num_tokens)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (seq_len, B, latent_dim)
+        Returns:
+            (B, num_tokens, seq_len) logits
+        """
+        x = self.dense(x)
+        x = F.gelu(x)
+        x = self.ln(x)
+        x = self.output(x)  # (seq_len, B, num_tokens)
+        x = x.permute(1, 2, 0)  # (B, num_tokens, seq_len)
+        return x
+
+
+class MaskTransformer(nn.Module):
+    """
+    Masked Transformer for motion generation (MoMask-style).
+    
+    Takes motion tokens (from RVQ-VAE) and text conditioning,
+    learns to predict masked tokens using BERT-style masking.
+    """
+    
+    def __init__(
+        self,
+        num_tokens: int,
+        code_dim: int,
+        latent_dim: int = 384,
+        ff_size: int = 1024,
+        num_layers: int = 8,
+        num_heads: int = 6,
+        dropout: float = 0.1,
+        clip_dim: int = 512,
+        clip_version: str = "ViT-B/32",
+        cond_drop_prob: float = 0.1,
+        device: str = "cuda",
+        max_seq_len: int = 100
+    ):
+        """
+        Args:
+            num_tokens: Size of motion token vocabulary (codebook size)
+            code_dim: Dimension of motion token embeddings
+            latent_dim: Transformer hidden dimension
+            ff_size: Feedforward dimension
+            num_layers: Number of transformer layers
+            num_heads: Number of attention heads
+            dropout: Dropout probability
+            clip_dim: CLIP embedding dimension
+            clip_version: CLIP model version
+            cond_drop_prob: Probability of dropping text condition (for CFG)
+            device: Device to run on
+            max_seq_len: Maximum sequence length
+        """
+        super().__init__()
+        
+        self.num_tokens = num_tokens
+        self.code_dim = code_dim
+        self.latent_dim = latent_dim
+        self.cond_drop_prob = cond_drop_prob
+        self.device = device
+        
+        # Special tokens
+        self.mask_id = num_tokens  # MASK token ID
+        self.pad_id = num_tokens + 1  # PAD token ID
+        
+        # Token embedding (+2 for MASK and PAD)
+        self.token_emb = nn.Embedding(num_tokens + 2, code_dim)
+        
+        # Input/output processing
+        self.input_process = InputProcess(code_dim, latent_dim)
+        self.output_process = OutputProcess(latent_dim, num_tokens)
+        
+        # Positional encoding
+        self.pos_encoder = PositionalEncoding(latent_dim, dropout, max_seq_len)
+        
+        # Text encoder (CLIP)
+        self.text_encoder = CLIPTextEncoder(
+            clip_version=clip_version,
+            device=device,
+            freeze=True
+        )
+        
+        # Text projection
+        self.text_proj = TextProjector(clip_dim, latent_dim, dropout)
+        
+        # Transformer encoder (in-context conditioning)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=latent_dim,
+            nhead=num_heads,
+            dim_feedforward=ff_size,
+            dropout=dropout,
+            activation='gelu',
+            batch_first=False
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        
+        # Noise schedule for masking
+        self.noise_schedule = cosine_schedule
+        
+        # Initialize weights
+        self.apply(self._init_weights)
+        
+        print(f"MaskTransformer initialized:")
+        print(f"  - Vocab size: {num_tokens} (+2 special tokens)")
+        print(f"  - Latent dim: {latent_dim}")
+        print(f"  - Layers: {num_layers}, Heads: {num_heads}")
+        print(f"  - Condition drop prob: {cond_drop_prob}")
+    
+    def _init_weights(self, module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            module.weight.data.normal_(mean=0.0, std=0.02)
+            if isinstance(module, nn.Linear) and module.bias is not None:
+                module.bias.data.zero_()
+        elif isinstance(module, nn.LayerNorm):
+            module.bias.data.zero_()
+            module.weight.data.fill_(1.0)
+    
+    def mask_cond(self, cond: torch.Tensor, force_mask: bool = False) -> torch.Tensor:
+        """
+        Apply condition dropout for classifier-free guidance.
+        
+        Args:
+            cond: (B, seq_len, dim) text condition
+            force_mask: If True, always mask (for CFG null condition)
+        """
+        if force_mask:
+            return torch.zeros_like(cond)
+        elif self.training and self.cond_drop_prob > 0:
+            bs = cond.shape[0]
+            mask = torch.bernoulli(torch.ones(bs, device=cond.device) * self.cond_drop_prob)
+            mask = mask.view(bs, 1, 1)
+            return cond * (1 - mask)
+        else:
+            return cond
+    
+    def encode_text(self, texts: List[str]) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Encode text using CLIP.
+        
+        Returns:
+            cond_emb: (B, seq_len, latent_dim) projected text embeddings
+            cond_mask: (B, seq_len) attention mask
+        """
+        # Get token-level embeddings
+        text_emb, text_mask = self.text_encoder.encode_text_tokens(texts)
+        
+        # Project to latent dimension
+        cond_emb = self.text_proj(text_emb)  # (B, seq_len, latent_dim)
+        
+        return cond_emb, text_mask
+    
+    def forward_transformer(
+        self,
+        motion_ids: torch.Tensor,
+        cond_emb: torch.Tensor,
+        cond_padding_mask: torch.Tensor,
+        motion_padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Forward pass through transformer.
+        
+        Args:
+            motion_ids: (B, seq_len) motion token IDs
+            cond_emb: (B, text_len, latent_dim) text embeddings
+            cond_padding_mask: (B, text_len) True = padding
+            motion_padding_mask: (B, seq_len) True = padding
+            
+        Returns:
+            logits: (B, num_tokens, seq_len)
+        """
+        B, seq_len = motion_ids.shape
+        text_len = cond_emb.shape[1]
+        
+        # Embed motion tokens
+        x = self.token_emb(motion_ids)  # (B, seq_len, code_dim)
+        x = self.input_process(x)  # (seq_len, B, latent_dim)
+        
+        # Prepare text condition
+        cond = cond_emb.permute(1, 0, 2)  # (text_len, B, latent_dim)
+        
+        # Add positional encoding
+        x = self.pos_encoder(x)
+        cond = self.pos_encoder(cond)
+        
+        # Concatenate text and motion (in-context conditioning)
+        xseq = torch.cat([cond, x], dim=0)  # (text_len + seq_len, B, latent_dim)
+        
+        # Create combined padding mask
+        padding_mask = torch.cat([cond_padding_mask, motion_padding_mask], dim=1)  # (B, text_len + seq_len)
+        
+        # Transformer forward
+        output = self.transformer(xseq, src_key_padding_mask=padding_mask)
+        
+        # Take only motion part
+        output = output[text_len:]  # (seq_len, B, latent_dim)
+        
+        # Project to logits
+        logits = self.output_process(output)  # (B, num_tokens, seq_len)
+        
+        return logits
+    
+    def forward(
+        self,
+        motion_ids: torch.Tensor,
+        texts: List[str],
+        m_lens: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, float]:
+        """
+        Training forward pass with random masking.
+        
+        Args:
+            motion_ids: (B, seq_len) ground truth motion token IDs
+            texts: List of text strings
+            m_lens: (B,) sequence lengths
+            
+        Returns:
+            loss: Cross-entropy loss
+            pred_ids: (B, seq_len) predicted token IDs
+            accuracy: Prediction accuracy on masked tokens
+        """
+        B, seq_len = motion_ids.shape
+        device = motion_ids.device
+        
+        # Create padding mask (True = padding)
+        non_pad_mask = lengths_to_mask(m_lens, seq_len)  # (B, seq_len)
+        padding_mask = ~non_pad_mask
+        
+        # Replace padding positions with PAD token
+        motion_ids = torch.where(non_pad_mask, motion_ids, self.pad_id)
+        
+        # Encode text
+        with torch.no_grad():
+            cond_emb, cond_att_mask = self.encode_text(texts)
+        
+        cond_padding_mask = (cond_att_mask == 0)  # True = padding
+        
+        # Apply condition dropout
+        cond_emb = self.mask_cond(cond_emb)
+        
+        # Random masking with cosine schedule
+        rand_time = uniform((B,), device=device)
+        rand_mask_probs = self.noise_schedule(rand_time)  # (B,)
+        num_tokens_to_mask = (seq_len * rand_mask_probs).round().clamp(min=1)
+        
+        # Create random mask
+        batch_randperm = torch.rand((B, seq_len), device=device).argsort(dim=-1)
+        mask = batch_randperm < num_tokens_to_mask.unsqueeze(-1)
+        
+        # Only mask non-padding positions
+        mask = mask & non_pad_mask
+        
+        # Create training target (masked positions are target, others are ignored)
+        labels = torch.where(mask, motion_ids, self.mask_id)
+        
+        # Create input (replace masked positions with MASK token)
+        x_ids = motion_ids.clone()
+        
+        # BERT-style masking:
+        # 80% -> MASK token
+        # 10% -> random token
+        # 10% -> keep original
+        
+        # 10% random replacement
+        mask_random = torch.bernoulli(torch.full((B, seq_len), 0.1, device=device)).bool() & mask
+        rand_tokens = torch.randint(0, self.num_tokens, (B, seq_len), device=device)
+        x_ids = torch.where(mask_random, rand_tokens, x_ids)
+        
+        # 80% MASK token (on non-random masked positions)
+        mask_token = torch.bernoulli(torch.full((B, seq_len), 0.8, device=device)).bool() & mask & ~mask_random
+        x_ids = torch.where(mask_token, self.mask_id, x_ids)
+        
+        # Forward through transformer
+        logits = self.forward_transformer(x_ids, cond_emb, cond_padding_mask, padding_mask)
+        
+        # Compute loss only on masked positions
+        # logits: (B, num_tokens, seq_len) -> transpose to (B, seq_len, num_tokens) for cross_entropy
+        logits_t = logits.permute(0, 2, 1).contiguous()  # (B, seq_len, num_tokens)
+        
+        loss = F.cross_entropy(
+            logits_t.reshape(-1, self.num_tokens),
+            labels.reshape(-1),
+            ignore_index=self.mask_id,
+            reduction='mean'
+        )
+        
+        # Get predictions
+        pred_ids = logits.argmax(dim=1)  # (B, seq_len)
+        
+        # Compute accuracy on masked positions
+        correct = (pred_ids == motion_ids) & mask
+        accuracy = correct.sum().float() / mask.sum().clamp(min=1)
+        
+        return loss, pred_ids, accuracy.item()
+    
+    def forward_with_cfg(
+        self,
+        motion_ids: torch.Tensor,
+        cond_emb: torch.Tensor,
+        cond_padding_mask: torch.Tensor,
+        motion_padding_mask: torch.Tensor,
+        cond_scale: float = 3.0
+    ) -> torch.Tensor:
+        """
+        Forward pass with classifier-free guidance.
+        
+        Args:
+            motion_ids: (B, seq_len) motion token IDs with MASK tokens
+            cond_emb: (B, text_len, latent_dim) text embeddings
+            cond_padding_mask: (B, text_len) True = padding
+            motion_padding_mask: (B, seq_len) True = padding
+            cond_scale: Guidance scale
+            
+        Returns:
+            logits: (B, num_tokens, seq_len) scaled logits
+        """
+        # Forward with condition
+        logits_cond = self.forward_transformer(
+            motion_ids, cond_emb, cond_padding_mask, motion_padding_mask
+        )
+        
+        # Forward without condition (null condition)
+        logits_uncond = self.forward_transformer(
+            motion_ids, 
+            self.mask_cond(cond_emb, force_mask=True),
+            cond_padding_mask,
+            motion_padding_mask
+        )
+        
+        # CFG: logits = uncond + scale * (cond - uncond)
+        logits = logits_uncond + cond_scale * (logits_cond - logits_uncond)
+        
+        return logits
+    
+    @torch.no_grad()
+    def generate(
+        self,
+        texts: List[str],
+        m_lens: torch.Tensor,
+        timesteps: int = 10,
+        cond_scale: float = 4.0,
+        temperature: float = 1.0,
+        topk_filter_thres: float = 0.9
+    ) -> torch.Tensor:
+        """
+        Generate motion tokens from text using iterative demasking.
+        
+        Args:
+            texts: List of text prompts
+            m_lens: (B,) target motion lengths
+            timesteps: Number of demasking steps
+            cond_scale: Classifier-free guidance scale
+            temperature: Sampling temperature
+            topk_filter_thres: Top-k filtering threshold
+            
+        Returns:
+            ids: (B, max_len) generated motion token IDs
+        """
+        self.eval()
+        
+        B = len(texts)
+        device = next(self.parameters()).device
+        max_len = m_lens.max().item()
+        
+        # Create padding mask
+        non_pad_mask = lengths_to_mask(m_lens, max_len)
+        padding_mask = ~non_pad_mask
+        
+        # Encode text
+        cond_emb, cond_att_mask = self.encode_text(texts)
+        cond_padding_mask = (cond_att_mask == 0)
+        
+        # Start with all MASK tokens
+        ids = torch.where(padding_mask, self.pad_id, self.mask_id)
+        scores = torch.where(padding_mask, 1e5, 0.0)
+        
+        # Iterative demasking
+        for step in range(timesteps):
+            # Get current mask probability based on timestep
+            t = torch.tensor(step / timesteps, device=device)
+            mask_prob = self.noise_schedule(t)
+            
+            # Number of tokens to keep masked
+            num_masked = torch.round(mask_prob * m_lens.float()).clamp(min=1).long()
+            
+            # Select tokens with lowest scores to remain masked
+            sorted_indices = scores.argsort(dim=1)
+            ranks = sorted_indices.argsort(dim=1)
+            is_mask = ranks < num_masked.unsqueeze(-1)
+            ids = torch.where(is_mask, self.mask_id, ids)
+            
+            # Forward with CFG
+            logits = self.forward_with_cfg(
+                ids, cond_emb, cond_padding_mask, padding_mask, cond_scale
+            )  # (B, num_tokens, seq_len)
+            
+            logits = logits.permute(0, 2, 1)  # (B, seq_len, num_tokens)
+            
+            # Apply top-k filtering
+            filtered_logits = top_k(logits, topk_filter_thres)
+            
+            # Sample
+            probs = F.softmax(filtered_logits / temperature, dim=-1)
+            pred_ids = torch.multinomial(probs.view(-1, self.num_tokens), 1).view(B, max_len)
+            
+            # Update IDs at masked positions
+            ids = torch.where(is_mask & non_pad_mask, pred_ids, ids)
+            
+            # Update scores (confidence for each token)
+            probs_no_temp = F.softmax(logits, dim=-1)
+            scores = probs_no_temp.gather(2, pred_ids.unsqueeze(-1)).squeeze(-1)
+            scores = torch.where(~is_mask, 1e5, scores)  # Don't re-mask already revealed tokens
+        
+        # Replace PAD tokens with -1 for clarity
+        ids = torch.where(padding_mask, -1, ids)
+        
+        return ids
+    
+    def parameters_wo_clip(self):
+        """Get parameters excluding CLIP (for optimizer)."""
+        return [p for n, p in self.named_parameters() if 'text_encoder' not in n]
+
+
+if __name__ == "__main__":
+    # Test the model
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    model = MaskTransformer(
+        num_tokens=512,
+        code_dim=256,
+        latent_dim=384,
+        ff_size=1024,
+        num_layers=6,
+        num_heads=6,
+        dropout=0.1,
+        clip_version="ViT-B/32",
+        device=device
+    ).to(device)
+    
+    # Count parameters
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters_wo_clip())
+    print(f"\nTotal parameters: {total_params:,}")
+    print(f"Trainable parameters (excluding CLIP): {trainable_params:,}")
+    
+    # Test forward pass
+    B, seq_len = 2, 50
+    motion_ids = torch.randint(0, 512, (B, seq_len), device=device)
+    texts = ["A person waves hello.", "Someone walks forward."]
+    m_lens = torch.tensor([50, 40], device=device)
+    
+    loss, pred_ids, acc = model(motion_ids, texts, m_lens)
+    print(f"\nTest forward pass:")
+    print(f"  Loss: {loss.item():.4f}")
+    print(f"  Accuracy: {acc:.4f}")
+    print(f"  Pred IDs shape: {pred_ids.shape}")
+    
+    # Test generation
+    gen_ids = model.generate(texts, m_lens, timesteps=10, cond_scale=4.0)
+    print(f"\nTest generation:")
+    print(f"  Generated IDs shape: {gen_ids.shape}")
+    print(f"  Sample IDs: {gen_ids[0, :10]}")
+
