@@ -14,6 +14,6 @@ datasets/*
 SnapMoGen/
 SnapMoGen/*
 =3.8.7
-
-
+dataset/
+transformer_checkpoints/
 
