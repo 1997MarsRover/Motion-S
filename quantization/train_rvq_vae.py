@@ -222,12 +222,16 @@ def train_rvq_vae(
                         logger.warning(f"Skipping {npy_file.name}: expected 2D array, got shape {sequence.shape}")
                         continue
                     
+                    if np.isnan(sequence).any() or np.isinf(sequence).any():
+                        logger.warning(f"Skipping {npy_file.name}: contains NaN or Inf values")
+                        continue
+                        
                     num_frames = sequence.shape[0]
                     all_features_list.append(sequence)
                     sequence_lengths.append(num_frames)
                     sequence_starts.append(current_start)
                     current_start += num_frames
-                    
+                
                 except Exception as e:
                     logger.warning(f"Failed to load {npy_file.name}: {e}")
                     continue
@@ -241,12 +245,25 @@ def train_rvq_vae(
                 if seq.shape[1] != first_dim:
                     logger.warning(f"Sequence {i} has different feature dim: {seq.shape[1]} vs {first_dim}")
             
-            # Concatenate into single array
-            all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, feature_dim)
+            # Pre-allocate array and fill it to save memory (avoids np.concatenate doubling memory)
+            total_frames = sum(sequence_lengths)
+            logger.info(f"Pre-allocating array for {total_frames} frames...")
+            all_features = np.empty((total_frames, first_dim), dtype=np.float32)
+            
+            curr_pos = 0
+            for seq in tqdm(all_features_list, desc="Filling feature array"):
+                l = seq.shape[0]
+                all_features[curr_pos:curr_pos+l] = seq.astype(np.float32)
+                curr_pos += l
+            
+            # Clear intermediate list and trigger GC
+            del all_features_list
+            gc.collect()
+            
             sequence_lengths = np.array(sequence_lengths, dtype=np.int64)
             sequence_starts = np.array(sequence_starts, dtype=np.int64)
             
-            logger.info(f"Loaded {len(all_features_list)} sequences into {all_features.shape[0]} total frames")
+            logger.info(f"Loaded {len(sequence_lengths)} sequences into {all_features.shape[0]} total frames")
             logger.info(f"Feature dimension: {first_dim}")
             
         elif batch_summary_path.suffix == '.npz':
@@ -276,25 +293,30 @@ def train_rvq_vae(
                     if d_pose.shape[1] != first_dim:
                         logger.warning(f"Sequence {i} has different feature dim: {d_pose.shape[1]} vs {first_dim}")
                 
-                # Concatenate all sequences
-                all_features_list = []
+                # Pre-allocate array and fill it to save memory
+                total_frames = sum(len(d) for d in d_poses)
+                logger.info(f"Pre-allocating array for {total_frames} frames...")
+                all_features = np.empty((total_frames, first_dim), dtype=np.float32)
+                
                 sequence_lengths = []
                 sequence_starts = []
                 current_start = 0
                 
-                for i, d_pose in enumerate(d_poses):
+                for i, d_pose in enumerate(tqdm(d_poses, desc="Processing d_pose")):
                     num_frames = d_pose.shape[0]
-                    all_features_list.append(d_pose)
+                    all_features[current_start:current_start+num_frames] = d_pose.astype(np.float32)
                     sequence_lengths.append(num_frames)
                     sequence_starts.append(current_start)
                     current_start += num_frames
                 
-                # Concatenate into single array
-                all_features = np.concatenate(all_features_list, axis=0)  # (total_frames, D_POSE)
+                # Clear d_poses and trigger GC
+                del d_poses
+                gc.collect()
+                
                 sequence_lengths = np.array(sequence_lengths, dtype=np.int64)
                 sequence_starts = np.array(sequence_starts, dtype=np.int64)
                 
-                logger.info(f"Concatenated {num_sequences} sequences into {all_features.shape[0]} total frames")
+                logger.info(f"Processed {num_sequences} sequences into {all_features.shape[0]} total frames")
             else:
                 raise ValueError("Unknown data format. Expected 'all_normalized_features' or 'd_pose' key.")
         else:
@@ -304,15 +326,19 @@ def train_rvq_vae(
         # Only normalize if not already normalized (old format with 'all_normalized_features' is already normalized)
         if not already_normalized:
             logger.info("Normalizing features...")
+            # Compute mean and std on original data (before any modifications)
             feature_mean = np.mean(all_features, axis=0, keepdims=True)  # (1, feature_dim)
             feature_std = np.std(all_features, axis=0, keepdims=True)  # (1, feature_dim)
             feature_std = np.where(feature_std < 1e-8, 1.0, feature_std)  # Avoid division by zero
             
-            all_features = (all_features - feature_mean) / feature_std
+            logger.info(f"  Feature mean range: [{feature_mean.min():.4f}, {feature_mean.max():.4f}]")
+            logger.info(f"  Feature std range (after fix): [{feature_std.min():.4f}, {feature_std.max():.4f}]")
+            
+            # Apply normalization in-place to save memory (mathematically identical to original)
+            all_features -= feature_mean
+            all_features /= feature_std
             
             logger.info("Features normalized (zero mean, unit variance)")
-            logger.info(f"  Feature mean range: [{feature_mean.min():.4f}, {feature_mean.max():.4f}]")
-            logger.info(f"  Feature std range: [{feature_std.min():.4f}, {feature_std.max():.4f}]")
         
         logger.info("Data loaded successfully")
     except Exception as e:
@@ -455,7 +481,7 @@ def train_rvq_vae(
             logger.warning(f"Unknown dtype {mixed_precision_dtype}, using float16")
             dtype = torch.float16
         
-        scaler = torch.cuda.amp.GradScaler(enabled=(dtype == torch.float16))
+        scaler = torch.amp.GradScaler('cuda', enabled=(dtype == torch.float16))
         logger.info(f"Mixed precision training enabled: {mixed_precision_dtype}")
     else:
         scaler = None
