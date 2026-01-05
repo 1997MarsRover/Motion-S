@@ -429,6 +429,94 @@ def process_bvh_motion(filepath, now_fps=30, target_fps=30, feet_thre=0.11,
     return data
 
 
+def batch_process_stitched_bvh(src_root, tgt_root, now_fps=24, target_fps=30,
+                               feet_thre=0.11, shift_one_frame=False, overwrite=False):
+    """
+    Process stitched BVH files from dataset folder structure.
+    
+    Expected structure:
+        src_root/
+            1630/
+                1630.bvh  <- stitched file (named after folder)
+                dream.bvh, have.bvh, me.bvh  <- source files (ignored)
+            1885/
+                1885.bvh
+                ...
+    
+    Args:
+        src_root: Root directory containing sentence folders with stitched BVH files
+        tgt_root: Root directory for output numpy files (flat structure)
+        now_fps: Original frame rate of stitched BVH files (default: 24)
+        target_fps: Target frame rate for features (default: 30)
+        feet_thre: Foot contact threshold
+        shift_one_frame: Whether to skip first frame
+        overwrite: Whether to overwrite existing files
+    """
+    src_root = Path(src_root)
+    tgt_root = Path(tgt_root)
+    tgt_root.mkdir(parents=True, exist_ok=True)
+    
+    # Find all sentence folders with stitched BVH files
+    stitched_files = []
+    for folder in os.listdir(src_root):
+        folder_path = src_root / folder
+        if not folder_path.is_dir():
+            continue
+        
+        # Look for stitched BVH file (named after the folder)
+        stitched_bvh = folder_path / f"{folder}.bvh"
+        if stitched_bvh.exists():
+            stitched_files.append((folder, stitched_bvh))
+    
+    logger.info(f"Found {len(stitched_files)} stitched BVH files to process")
+    
+    if len(stitched_files) == 0:
+        logger.warning(f"No stitched BVH files found in {src_root}")
+        logger.warning("Expected structure: src_root/ID/ID.bvh")
+        return
+    
+    num_frame = 0
+    processed = 0
+    skipped = 0
+    failed = 0
+    
+    for sentence_id, bvh_path in tqdm(stitched_files, desc="Processing stitched BVHs"):
+        try:
+            output_path = tgt_root / f"{sentence_id}.npy"
+            
+            # Skip if already exists and not overwriting
+            if output_path.exists() and not overwrite:
+                skipped += 1
+                continue
+            
+            data = process_bvh_motion(
+                str(bvh_path),
+                now_fps=now_fps,
+                target_fps=target_fps,
+                feet_thre=feet_thre,
+                shift_one_frame=shift_one_frame
+            )
+            
+            np.save(output_path, data)
+            num_frame += len(data)
+            processed += 1
+            
+        except Exception as e:
+            logger.error(f"Failed to process {sentence_id}: {e}")
+            failed += 1
+            import traceback
+            traceback.print_exc()
+    
+    logger.info("=" * 60)
+    logger.info("PROCESSING COMPLETE")
+    logger.info("=" * 60)
+    logger.info(f"Processed: {processed}, Skipped: {skipped}, Failed: {failed}")
+    if processed > 0:
+        logger.info(f"Total duration: {num_frame/target_fps/3600:.4f}h")
+        logger.info(f"Average duration: {num_frame/target_fps/processed:.4f}s")
+        logger.info(f"Total frames: {num_frame}")
+
+
 def batch_process_bvh_files(src_root, tgt_root, folders=None, now_fps=30, 
                             target_fps=30, feet_thre=0.11, shift_one_frame=True):
     """
@@ -531,17 +619,47 @@ def batch_process_bvh_files(src_root, tgt_root, folders=None, now_fps=30,
 
 
 if __name__ == "__main__":
-    # Example usage
-    src_root = "/home/anthony_signvrse/KaggleXsignvrse/motion-s"
-    tgt_root = "/home/anthony_signvrse/KaggleXsignvrse/data/motion-s_feats"
+    import argparse
     
-    batch_process_bvh_files(
-        src_root=src_root,
-        tgt_root=tgt_root,
-        folders=None,  # Process all folders
-        now_fps=30,
-        target_fps=30, #
-        feet_thre=0.11,
-        shift_one_frame=True
-    )
+    parser = argparse.ArgumentParser(description="Process BVH files into motion features")
+    parser.add_argument('--src', default='/home/anthony_signvrse/KaggleXsignvrse/dataset',
+                        help='Source directory with stitched BVH files')
+    parser.add_argument('--tgt', default='/home/anthony_signvrse/KaggleXsignvrse/data/motion-s_feats',
+                        help='Target directory for numpy feature files')
+    parser.add_argument('--now-fps', type=int, default=24,
+                        help='Original frame rate of BVH files (default: 24)')
+    parser.add_argument('--target-fps', type=int, default=30,
+                        help='Target frame rate for features (default: 30)')
+    parser.add_argument('--feet-thre', type=float, default=0.11,
+                        help='Foot contact detection threshold')
+    parser.add_argument('--overwrite', action='store_true',
+                        help='Overwrite existing feature files')
+    parser.add_argument('--mode', choices=['stitched', 'batch'], default='stitched',
+                        help='Processing mode: stitched (dataset/ID/ID.bvh) or batch (folder/*.bvh)')
+    
+    args = parser.parse_args()
+    
+    if args.mode == 'stitched':
+        # Process stitched BVH files from dataset folder structure
+        # Expected: dataset/1630/1630.bvh, dataset/1885/1885.bvh, etc.
+        batch_process_stitched_bvh(
+            src_root=args.src,
+            tgt_root=args.tgt,
+            now_fps=args.now_fps,
+            target_fps=args.target_fps,
+            feet_thre=args.feet_thre,
+            shift_one_frame=False,
+            overwrite=args.overwrite
+        )
+    else:
+        # Process BVH files in batch mode (original behavior)
+        batch_process_bvh_files(
+            src_root=args.src,
+            tgt_root=args.tgt,
+            folders=None,
+            now_fps=args.now_fps,
+            target_fps=args.target_fps,
+            feet_thre=args.feet_thre,
+            shift_one_frame=True
+        )
 

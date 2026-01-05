@@ -1,15 +1,18 @@
 from google.cloud import storage
 import os
+import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 # === Configuration ===
 CREDENTIALS_PATH = "/home/anthony_signvrse/KaggleXsignvrse/signvrse.json"
 BUCKET_NAME = "motion-s"
 SOURCE_FOLDER = "bvhs-processed"
-DEST_FOLDER = "motion-s"
-MAX_WORKERS = 8  # Number of parallel downloads
+DEST_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/dataset"
+CSV_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
+MAX_WORKERS = 12  # Number of parallel downloads
 
-# Authenticate with Google Cloud
+# Authenticate with Google Cloud*-
 os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = CREDENTIALS_PATH
 
 # Initialize the storage client
@@ -19,36 +22,118 @@ bucket = client.bucket(BUCKET_NAME)
 # Ensure destination folder exists
 os.makedirs(DEST_FOLDER, exist_ok=True)
 
-# List and download all .bvh files
+# Build case-insensitive lookup of available BVH files
+print("Building BVH file index from bucket (case-insensitive)...")
 blobs = client.list_blobs(BUCKET_NAME, prefix=SOURCE_FOLDER + "/")
+# Map: lowercase filename (without path) -> actual blob name (full path)
+bvh_lookup = {}
+for blob in blobs:
+    if blob.name.endswith(".bvh"):
+        filename = os.path.basename(blob.name)
+        bvh_lookup[filename.lower()] = blob.name
+print(f"Indexed {len(bvh_lookup)} BVH files in bucket")
 
-# First, collect all .bvh files
-bvh_files = [blob for blob in blobs if blob.name.endswith(".bvh")]
 
-# Display count
-print(f"📊 Found {len(bvh_files)} .bvh file(s)")
-
-def download_file(blob):
-    """Download a single file from GCS"""
-    filename = os.path.basename(blob.name)
-    local_path = os.path.join(DEST_FOLDER, filename)
-    try:
-        blob.download_to_filename(local_path)
-        return f"✅ Downloaded: {filename}"
-    except Exception as e:
-        return f"❌ Error downloading {filename}: {str(e)}"
-
-# Download all .bvh files in parallel
-print(f"🚀 Starting parallel download with {MAX_WORKERS} workers...")
-with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-    # Submit all download tasks
-    future_to_blob = {executor.submit(download_file, blob): blob for blob in bvh_files}
+def download_bvh_for_sentence(row):
+    """Download BVH files for a single sentence and create metadata file"""
+    sentence_id = row['id']
+    sentence = row['sentence']
+    gloss = row['gloss']
+    bvh_files_str = row['bvh_files']
     
-    # Process completed downloads
-    completed = 0
-    for future in as_completed(future_to_blob):
-        result = future.result()
-        completed += 1
-        print(f"[{completed}/{len(bvh_files)}] {result}")
+    # Create folder for this sentence ID
+    sentence_folder = os.path.join(DEST_FOLDER, str(sentence_id))
+    os.makedirs(sentence_folder, exist_ok=True)
+    
+    # Create metadata text file with sentence and gloss
+    metadata_path = os.path.join(sentence_folder, "metadata.txt")
+    with open(metadata_path, 'w', encoding='utf-8') as f:
+        f.write(f"SENTENCE: {sentence}\n")
+        f.write(f"GLOSS: {gloss.upper()}\n")
+    
+    # Parse BVH file names (comma-separated)
+    bvh_names = [name.strip() for name in bvh_files_str.split(',') if name.strip()]
+    
+    downloaded = []
+    errors = []
+    
+    for bvh_name in bvh_names:
+        # Add .bvh extension if not present
+        if not bvh_name.endswith('.bvh'):
+            bvh_filename = f"{bvh_name}.bvh"
+        else:
+            bvh_filename = bvh_name
+        
+        # Case-insensitive lookup
+        lookup_key = bvh_filename.lower()
+        
+        if lookup_key in bvh_lookup:
+            # Found the file (case-insensitive match)
+            actual_blob_path = bvh_lookup[lookup_key]
+            actual_filename = os.path.basename(actual_blob_path)
+            local_path = os.path.join(sentence_folder, actual_filename)
+            
+            try:
+                blob = bucket.blob(actual_blob_path)
+                blob.download_to_filename(local_path)
+                downloaded.append(actual_filename)
+            except Exception as e:
+                errors.append(f"{bvh_filename} ({str(e)})")
+        else:
+            errors.append(f"{bvh_filename} (not found)")
+    
+    return {
+        'id': sentence_id,
+        'downloaded': downloaded,
+        'errors': errors,
+        'total_expected': len(bvh_names)
+    }
 
-print("✅ All .bvh files downloaded successfully!")
+
+def main():
+    # Read CSV file
+    print(f"Reading CSV from: {CSV_PATH}")
+    rows = []
+    with open(CSV_PATH, 'r', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    
+    print(f"Found {len(rows)} sentences to process")
+    
+    # Process all sentences in parallel
+    print(f"Starting parallel download with {MAX_WORKERS} workers...")
+    
+    completed = 0
+    total_downloaded = 0
+    total_errors = 0
+    
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_row = {executor.submit(download_bvh_for_sentence, row): row for row in rows}
+        
+        for future in as_completed(future_to_row):
+            result = future.result()
+            completed += 1
+            
+            downloaded_count = len(result['downloaded'])
+            error_count = len(result['errors'])
+            total_downloaded += downloaded_count
+            total_errors += error_count
+            
+            status = "✅" if error_count == 0 else "⚠️"
+            print(f"[{completed}/{len(rows)}] {status} ID {result['id']}: {downloaded_count}/{result['total_expected']} files downloaded", end="")
+            
+            if result['errors']:
+                print(f" | Errors: {', '.join(result['errors'])}")
+            else:
+                print()
+    
+    print("\n" + "="*60)
+    print(f"✅ Processing complete!")
+    print(f"   📁 Sentences processed: {len(rows)}")
+    print(f"   📥 BVH files downloaded: {total_downloaded}")
+    print(f"   ❌ Errors: {total_errors}")
+    print(f"   📂 Output folder: {DEST_FOLDER}")
+
+
+if __name__ == "__main__":
+    main()
