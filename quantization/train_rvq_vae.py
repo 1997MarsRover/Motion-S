@@ -714,7 +714,11 @@ def train_rvq_vae(
                         'batch_global_loss': global_loss_val,
                         'batch_vel_loss': vel_loss_val,
                         'batch_commit_loss': commit_loss_val,
+                        # Aliases to harmonize with previous naming
+                        'batch_rec': recon_loss_val,
+                        'batch_vel': vel_loss_val,
                         'learning_rate': current_lr,
+                        'lr': current_lr,
                         'epoch': epoch + 1,
                         'batch': batch_idx,
                         'global_step': global_iter
@@ -803,6 +807,7 @@ def train_rvq_vae(
         log_dict = {
             'epoch': epoch + 1,
             'train_loss': avg_loss,
+            'epoch_loss': avg_loss,  # alias for compatibility
             'recon_loss': avg_recon_loss,
             'global_loss': avg_global_loss,
             'vel_loss': avg_vel_loss,
@@ -811,6 +816,7 @@ def train_rvq_vae(
             'max_batch_loss': max_batch_loss,
             'best_loss': best_loss,
             'learning_rate': current_lr,
+            'lr': current_lr,  # alias for compatibility
         }
         if torch.cuda.is_available() and allocated is not None:
             log_dict['gpu_memory_allocated_gb'] = allocated
