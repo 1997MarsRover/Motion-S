@@ -49,7 +49,7 @@ def load_models(
     """
     # Load transformer checkpoint
     print(f"Loading transformer from {transformer_path}...")
-    trans_ckpt = torch.load(transformer_path, map_location=device)
+    trans_ckpt = torch.load(transformer_path, map_location=device, weights_only=False)
     
     # Load training args
     args_path = Path(transformer_path).parent / "args.json"
@@ -61,7 +61,7 @@ def load_models(
     
     # Load VQ checkpoint
     print(f"Loading RVQ-VAE from {vq_path}...")
-    vq_ckpt = torch.load(vq_path, map_location=device)
+    vq_ckpt = torch.load(vq_path, map_location=device, weights_only=False)
     
     # Get VQ config
     vq_config = vq_ckpt.get('model_config', {})
