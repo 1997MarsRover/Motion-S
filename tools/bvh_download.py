@@ -5,12 +5,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # === Configuration ===
-CREDENTIALS_PATH = "/home/anthony_signvrse/KaggleXsignvrse/signvrse.json"
+CREDENTIALS_PATH = "/home/kanyi_signvrse/KaggleXsignvrse/signvrse.json"
 BUCKET_NAME = "motion-s"
 SOURCE_FOLDER = "bvhs-processed"
-DEST_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/dataset"
-CSV_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
+DEST_FOLDER = "/home/kanyi_signvrse/KaggleXsignvrse/dataset"
+CSV_PATH = "/home/kanyi_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
 MAX_WORKERS = 12  # Number of parallel downloads
+# CREDENTIALS_PATH = "/home/anthony_signvrse/KaggleXsignvrse/signvrse.json"
+# BUCKET_NAME = "motion-s"
+# SOURCE_FOLDER = "bvhs-processed"
+# DEST_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/dataset"
+# CSV_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
+# MAX_WORKERS = 12  # Number of parallel downloads
 
 # Authenticate with Google Cloud*-
 os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = CREDENTIALS_PATH
