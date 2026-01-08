@@ -14,7 +14,7 @@ Feature Representation:
 - Foot contacts (4D): Binary contact labels for left/right foot joints
 
 Preprocessing Steps:
-1. Downsampling to target FPS
+1. Resampling to target FPS (downsampling or upsampling with interpolation)
 2. Forward kinematics to get global positions
 3. Floor alignment (put character on ground)
 4. Forward direction extraction and smoothing
@@ -31,6 +31,7 @@ import sys
 from pathlib import Path
 from collections import defaultdict
 from scipy.ndimage import gaussian_filter1d
+from scipy.interpolate import interp1d
 from tqdm import tqdm
 import logging
 
@@ -179,7 +180,10 @@ def process_bvh_motion(filepath, now_fps=30, target_fps=30, feet_thre=0.11,
     Args:
         filepath: Path to BVH file
         now_fps: Original frame rate
-        target_fps: Target frame rate (must divide now_fps)
+        target_fps: Target frame rate
+            - If now_fps > target_fps: Downsampling (now_fps must be divisible by target_fps)
+            - If now_fps < target_fps: Upsampling (interpolation will be applied)
+            - If now_fps == target_fps: No resampling
         feet_thre: Threshold for foot contact detection
         shift_one_frame: Whether to skip first frame
         contact_joint_names: Custom contact joint names (optional)
@@ -235,12 +239,55 @@ def process_bvh_motion(filepath, now_fps=30, target_fps=30, feet_thre=0.11,
         logger.warning(f"Could not find contact joints. Found: {contact_ids}")
         fid_l, fid_r = [], []
     
-    # Downsampling
-    assert now_fps % target_fps == 0, f"Invalid target fps! {now_fps} must be divisible by {target_fps}"
-    ds_rate = now_fps // target_fps
-    
-    rotations = local_quaternions[::ds_rate]
-    positions = local_positions[::ds_rate]
+    # Resampling (downsampling or upsampling)
+    if now_fps == target_fps:
+        # No resampling needed
+        rotations = local_quaternions
+        positions = local_positions
+    elif now_fps > target_fps:
+        # Downsampling: require divisibility for clean downsampling
+        assert now_fps % target_fps == 0, f"Invalid target fps! {now_fps} must be divisible by {target_fps} for downsampling"
+        ds_rate = now_fps // target_fps
+        rotations = local_quaternions[::ds_rate]
+        positions = local_positions[::ds_rate]
+    else:
+        # Upsampling: interpolate frames
+        # Calculate upsampling factor
+        upsample_factor = target_fps / now_fps
+        
+        # Create time arrays
+        original_times = np.arange(len(local_quaternions))
+        # Create new time array with upsampled rate
+        # We want to go from 0 to len-1 with step of 1/upsample_factor
+        new_length = int((len(local_quaternions) - 1) * upsample_factor) + 1
+        new_times = np.linspace(0, len(local_quaternions) - 1, new_length)
+        
+        # Interpolate positions (linear interpolation is fine for positions)
+        positions = np.zeros((new_length, local_positions.shape[1], local_positions.shape[2]))
+        for joint_idx in range(local_positions.shape[1]):
+            for coord_idx in range(local_positions.shape[2]):
+                interp_func = interp1d(original_times, local_positions[:, joint_idx, coord_idx], 
+                                      kind='linear', bounds_error=False, fill_value='extrapolate')
+                positions[:, joint_idx, coord_idx] = interp_func(new_times)
+        
+        # Interpolate quaternions (use spherical linear interpolation)
+        # For quaternions, we'll use linear interpolation of components followed by normalization
+        # This is a reasonable approximation for small time steps
+        rotations = np.zeros((new_length, local_quaternions.shape[1], local_quaternions.shape[2]))
+        for joint_idx in range(local_quaternions.shape[1]):
+            # Linear interpolation of quaternion components
+            interp_quat = np.zeros((new_length, 4))
+            for comp_idx in range(4):
+                interp_func = interp1d(original_times, local_quaternions[:, joint_idx, comp_idx],
+                                      kind='linear', bounds_error=False, fill_value='extrapolate')
+                interp_quat[:, comp_idx] = interp_func(new_times)
+            
+            # Normalize quaternions to ensure they remain valid
+            norms = np.linalg.norm(interp_quat, axis=1, keepdims=True)
+            norms = np.where(norms < 1e-8, 1.0, norms)  # Avoid division by zero
+            rotations[:, joint_idx, :] = interp_quat / norms
+        
+        logger.info(f"Upsampled motion from {now_fps} fps to {target_fps} fps: {len(local_quaternions)} -> {new_length} frames")
     
     # Forward Kinematics
     skeleton = Skeleton(offsets, parents, device="cpu")

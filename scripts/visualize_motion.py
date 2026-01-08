@@ -112,123 +112,134 @@ def get_bone_connections(joint_hierarchy):
 
 
 def create_animation(positions, joint_hierarchy, joint_names, output_path, 
-                    fps=30, title="Motion Visualization"):
+                    fps=30, title="Motion Visualization", tracking=True):
     """
-    Create animated video of skeleton motion.
-    
-    Args:
-        positions: (N, J, 3) array of joint positions
-        joint_hierarchy: Dict mapping child_idx -> parent_idx
-        joint_names: List of joint names
-        output_path: Path to save video
-        fps: Frames per second
-        title: Title for the animation
+    Create animated video of skeleton motion with improved camera and speed.
     """
     num_frames = positions.shape[0]
-    num_joints = positions.shape[1]
     
     print(f"Creating animation: {num_frames} frames at {fps} fps")
-    print(f"Duration: {num_frames / fps:.2f} seconds")
     
     # Get bone connections
     bones = get_bone_connections(joint_hierarchy)
     
-    # Calculate global bounds for consistent view
-    min_vals = np.min(positions, axis=(0, 1))
-    max_vals = np.max(positions, axis=(0, 1))
-    center = (min_vals + max_vals) / 2
-    max_range = np.max(max_vals - min_vals)
-    limit = max_range * 0.6  # Add buffer
+    # --- INTELLIGENT ZOOM CALCULATION ---
+    # Instead of the global room size, we calculate the size of the skeleton 
+    # based on the first frame to determine a tight zoom radius.
+    root_pos = positions[0, 0] # Assuming joint 0 is root
+    # Calculate max distance from root to any joint in the first frame
+    dists = np.linalg.norm(positions[0] - root_pos, axis=1)
+    skeleton_size = np.max(dists)
+    
+    # Set the plot radius (zoom level) with a small buffer
+    # If the skeleton is compact, this zooms in. If large, it zooms out.
+    radius = skeleton_size * 1.5 
     
     # Create figure
-    fig = plt.figure(figsize=(12, 10))
+    fig = plt.figure(figsize=(10, 8)) # Standard 4:3 aspect ratio
     ax = fig.add_subplot(111, projection='3d')
     
-    # Style settings - white background
+    # Style settings
     ax.set_facecolor('white')
     fig.patch.set_facecolor('white')
     
-    # Initialize plot elements - smaller joints for finger visibility
-    joint_scatter = ax.scatter([], [], [], c='#e74c3c', s=8, alpha=0.9)
+    # Hide axis ticks for cleaner look
+    ax.set_xticklabels([])
+    ax.set_yticklabels([])
+    ax.set_zticklabels([])
+    
+    # Initialize plot elements
+    # Joints: darker red, slightly larger
+    joint_scatter = ax.scatter([], [], [], c='#c0392b', s=15, depthshade=True)
+    
+    # Bones: Dark blue lines
     bone_lines = []
     for _ in bones:
-        line, = ax.plot([], [], [], c='#2c3e50', lw=1.5, alpha=0.9)
+        line, = ax.plot([], [], [], c='#2980b9', lw=2, alpha=1.0)
         bone_lines.append(line)
+        
+    # Floor: A graphical anchor to see ground contact
+    # We initialize it here but update it in the loop
     
-    # Frame counter text
-    frame_text = ax.text2D(0.02, 0.95, '', transform=ax.transAxes, 
-                           color='black', fontsize=12, fontweight='bold')
-    
+    # Frame text
+    frame_text = ax.text2D(0.05, 0.95, '', transform=ax.transAxes, 
+                           color='#333333', fontsize=12, family='monospace')
+
     def init():
-        """Initialize animation."""
-        ax.set_xlim(center[0] - limit, center[0] + limit)
-        ax.set_ylim(center[2] - limit, center[2] + limit)  # Z as depth
-        ax.set_zlim(center[1] - limit, center[1] + limit)  # Y as up
+        ax.set_xlabel('X')
+        ax.set_ylabel('Z') # Visual depth
+        ax.set_zlabel('Y') # Visual up
         
-        ax.set_xlabel('X', color='black')
-        ax.set_ylabel('Z', color='black')
-        ax.set_zlabel('Y', color='black')
-        ax.tick_params(colors='black')
+        # Grid settings
+        ax.grid(False) # Turn off default grid, it's messy
         
-        # Light grid on white background
-        ax.grid(True, alpha=0.3)
-        ax.xaxis.pane.fill = True
-        ax.yaxis.pane.fill = True
-        ax.zaxis.pane.fill = True
-        ax.xaxis.pane.set_facecolor('white')
-        ax.yaxis.pane.set_facecolor('white')
-        ax.zaxis.pane.set_facecolor('white')
-        
-        # Set fixed view angle (front view to see hands/fingers)
-        ax.view_init(elev=10, azim=90)
-        
+        # Set initial view
+        ax.view_init(elev=15, azim=45)
         return [joint_scatter] + bone_lines + [frame_text]
-    
+
     def update(frame):
-        """Update animation for each frame."""
         pos = positions[frame]  # (J, 3)
         
-        # Update joints - swap Y and Z for visualization (Y-up to Z-up)
+        # 1. Update Joints
+        # Matplotlib 3D expects (x, y, z). 
+        # Usually Motion data is Y-up. Matplotlib is Z-up.
+        # Mapping: Input X -> Plot X, Input Z -> Plot Y, Input Y -> Plot Z
         joint_scatter._offsets3d = (pos[:, 0], pos[:, 2], pos[:, 1])
         
-        # Update bones
+        # 2. Update Bones
         for i, (parent_idx, child_idx) in enumerate(bones):
-            parent_pos = pos[parent_idx]
-            child_pos = pos[child_idx]
-            bone_lines[i].set_data([parent_pos[0], child_pos[0]], 
-                                   [parent_pos[2], child_pos[2]])  # X, Z
-            bone_lines[i].set_3d_properties([parent_pos[1], child_pos[1]])  # Y as up
+            p = pos[parent_idx]
+            c = pos[child_idx]
+            bone_lines[i].set_data([p[0], c[0]], [p[2], c[2]]) # X, Z (mapped to plot X, Y)
+            bone_lines[i].set_3d_properties([p[1], c[1]])      # Y (mapped to plot Z)
+
+        # 3. Update Camera / Zoom
+        # Center of the plot (Target)
+        if tracking:
+            # Track the root joint (index 0)
+            target = pos[0]
+            center_x, center_z, center_y = target[0], target[2], target[1]
+        else:
+            # Fixed camera (center of the whole sequence volume)
+            # Calculated once roughly for performance or pre-calced outside
+            center_x, center_z, center_y = 0, 0, 0 
+
+        # Apply limits based on the calculated radius
+        ax.set_xlim(center_x - radius, center_x + radius)
+        ax.set_ylim(center_z - radius, center_z + radius)
+        ax.set_zlim(center_y - radius, center_y + radius) # Keep vertical centered on root height or 0? 
         
-        # Update frame counter
+        # Correction: Usually we want the floor at 0. 
+        # So Z-limit (visual up) should be [0, 2*radius] roughly?
+        # Let's keep it centered on the character for "Zoom" focus.
+        ax.set_zlim(center_y - radius, center_y + radius)
+
+        # Update text
         frame_text.set_text(f'Frame: {frame}/{num_frames-1}')
         
-        # Fixed camera - no rotation
-        # View is set in init() for consistent perspective
-        
         return [joint_scatter] + bone_lines + [frame_text]
-    
+
     # Create animation
+    # Using a slightly higher interval if FPS is low, but usually 1000/fps is correct
     anim = FuncAnimation(fig, update, init_func=init, 
                         frames=num_frames, interval=1000/fps, blit=False)
     
-    # Add title
-    ax.set_title(title, color='black', fontsize=14, fontweight='bold', pad=20)
+    ax.set_title(title, pad=20)
     
     # Save animation
     output_path = Path(output_path)
+    print("Saving video... (this might take a moment)")
     
     if output_path.suffix.lower() == '.gif':
-        print("Saving as GIF...")
         writer = PillowWriter(fps=fps)
         anim.save(str(output_path), writer=writer)
     else:
-        print("Saving as MP4...")
         try:
-            writer = FFMpegWriter(fps=fps, metadata={'title': title}, bitrate=2000)
+            # bitrate=3000 for better quality
+            writer = FFMpegWriter(fps=fps, metadata={'title': title}, bitrate=3000)
             anim.save(str(output_path), writer=writer)
         except Exception as e:
-            print(f"FFMpeg failed: {e}")
-            print("Trying to save as GIF instead...")
+            print(f"FFMpeg failed ({e}). Falling back to GIF.")
             output_path = output_path.with_suffix('.gif')
             writer = PillowWriter(fps=fps)
             anim.save(str(output_path), writer=writer)
@@ -236,7 +247,6 @@ def create_animation(positions, joint_hierarchy, joint_names, output_path,
     plt.close()
     print(f"Saved animation to: {output_path}")
     return output_path
-
 
 def create_frame_grid(positions, joint_hierarchy, output_path, 
                      num_frames=9, title="Motion Frames"):
@@ -353,6 +363,18 @@ def main():
         default=9,
         help="Number of frames in grid (default: 9)"
     )
+
+        parser.add_argument(
+        "--downsample",
+        type=int,
+        default=1,
+        help="Downsample factor for speed (e.g., 2 skips every other frame). Higher = Faster rendering."
+    )
+    parser.add_argument(
+        "--static_camera",
+        action="store_true",
+        help="If set, keeps camera fixed (good for trajectory). Default is tracking camera (good for detail)."
+    )
     
     args = parser.parse_args()
     
@@ -389,12 +411,19 @@ def main():
         sys.exit(1)
     
     # Reconstruct positions
+# Reconstruct positions
     print("Reconstructing skeleton positions...")
     try:
         positions, joint_hierarchy, joint_names = reconstruct_positions_from_motion_process_features(
             features, bvh_path=bvh_path
         )
-        print(f"Reconstructed: {positions.shape[0]} frames, {positions.shape[1]} joints")
+        print(f"Original shape: {positions.shape[0]} frames, {positions.shape[1]} joints")
+        
+        # --- APPLY DOWNSAMPLING ---
+        if args.downsample > 1:
+            positions = positions[::args.downsample]
+            print(f"Downsampled by {args.downsample}x. New shape: {positions.shape[0]} frames.")
+            
     except Exception as e:
         print(f"Error reconstructing positions: {e}")
         import traceback
@@ -402,6 +431,7 @@ def main():
         sys.exit(1)
     
     # Create animation
+# Create animation
     try:
         create_animation(
             positions, 
@@ -409,7 +439,8 @@ def main():
             joint_names,
             output_path,
             fps=args.fps,
-            title=args.title
+            title=args.title,
+            tracking=not args.static_camera # Pass tracking logic
         )
     except Exception as e:
         print(f"Error creating animation: {e}")

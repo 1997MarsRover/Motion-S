@@ -12,3 +12,6 @@ jupyter
 notebook
 ipykernel
 ipywidgets
+tensorboard
+sentence-transformers
+google-genai
