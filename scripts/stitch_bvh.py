@@ -42,6 +42,7 @@ def blend_clips_quaternion(clip_a: np.ndarray, clip_b: np.ndarray, order: str, b
         return np.vstack([clip_a, clip_b])
     trans_a, trans_b = clip_a[-blend_range:], clip_b[:blend_range]
     weights = np.linspace(0, 1, blend_range)
+    weights = weights * weights * (3.0 - 2.0 * weights)
     blended = np.zeros_like(trans_a)
     for i in range(3):
         blended[:, i] = (1 - weights) * trans_a[:, i] + weights * trans_b[:, i]
@@ -80,10 +81,16 @@ def write_bvh(path, header, data, ft):
         for frame in data:
             f.write(" ".join(f"{v:.6f}" for v in frame) + "\n")
 
-def process_sentence(task: Dict, args):
+def process_sentence(task: Dict, args, output_dir: Path = None):
     s_id = task['id']
     s_dir = Path(args.dataset_dir) / s_id
-    output_path = s_dir / f"{s_id}.bvh"
+    
+    # Use custom output directory if provided, otherwise use source directory
+    if output_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = output_dir / f"{s_id}.bvh"
+    else:
+        output_path = s_dir / f"{s_id}.bvh"
 
     if not s_dir.exists():
         logging.error(f"Directory missing: {s_dir}")
@@ -135,10 +142,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--dataset-dir', default='/home/anthony_signvrse/KaggleXsignvrse/dataset')
     parser.add_argument('--csv-file', default='/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv')
-    parser.add_argument('--velocity-threshold', type=float, default=0.5)
+    parser.add_argument('--output-dir', type=str, default=None, help='Custom output directory for stitched BVH files')
+    parser.add_argument('--sample-size', type=int, default=None, help='Number of samples to process (for testing)')
+    parser.add_argument('--velocity-threshold', type=float, default=1.0)
     parser.add_argument('--min-keep-frames', type=int, default=15)
-    parser.add_argument('--blend-frames', type=int, default=10)
-    parser.add_argument('--window-length', type=int, default=11)
+    parser.add_argument('--blend-frames', type=int, default=60)
+    parser.add_argument('--window-length', type=int, default=60)
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args()
 
@@ -148,9 +157,20 @@ def main():
         for row in reader:
             tasks.append({'id': row['id'], 'seq': [n.strip() + ".bvh" for n in row['bvh_files'].split(',')]})
 
+    # Limit to sample size if specified
+    if args.sample_size:
+        tasks = tasks[:args.sample_size]
+        print(f"Processing sample of {len(tasks)} items")
+    
+    # Setup output directory
+    output_dir = Path(args.output_dir) if args.output_dir else None
+    if output_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Output directory: {output_dir}")
+
     success_count = 0
     for task in tqdm(tasks, desc="Stitching BVHs"):
-        if process_sentence(task, args):
+        if process_sentence(task, args, output_dir):
             success_count += 1
             
     print(f"Completed: {success_count}/{len(tasks)}")
