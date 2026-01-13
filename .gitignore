@@ -16,4 +16,8 @@ SnapMoGen/*
 =3.8.7
 dataset/
 transformer_checkpoints/
+test_results_rvq/*
+notebook_output/*
+.ruff_cache/*
+
 

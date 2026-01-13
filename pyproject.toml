@@ -5,6 +5,8 @@ description = "Motion-S"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "clip",
+    "ffmpeg-python>=0.2.0",
     "google-cloud>=0.34.0",
     "google-cloud-storage>=3.7.0",
     "google-genai>=1.56.0",
@@ -20,7 +22,12 @@ dependencies = [
     "scipy>=1.16.3",
     "seaborn>=0.13.2",
     "spacy>=3.8.9",
+    "tensorboard>=2.20.0",
     "torch>=2.9.0",
     "torchvision>=0.24.0",
     "tqdm>=4.67.1",
+    "wandb>=0.23.1",
 ]
+
+[tool.uv.sources]
+clip = { git = "https://github.com/openai/CLIP.git", rev = "dcba3cb2e2827b402d2701e7e1c7d9fed8a20ef1" }

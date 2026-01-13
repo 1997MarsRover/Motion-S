@@ -9,7 +9,7 @@ CSV_OUTPUT_PATH = "glossed_sentences_output.csv"
 
 API_URL = "https://glosser-api-817689209292.europe-west4.run.app/v2/gloss-and-search"
 
-MAX_SENTENCES = 40000
+MAX_SENTENCES = 70000
 REQUEST_DELAY = 0.2  # seconds between requests
 BATCH_SAVE_SIZE = 10  # save to CSV every 10 new results
 

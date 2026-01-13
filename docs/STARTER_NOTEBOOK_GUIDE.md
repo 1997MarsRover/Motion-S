@@ -174,6 +174,86 @@ print(f"Generated motion shape: {motions[0].shape}")
 np.save("my_first_generation.npy", motions[0])
 ```
 
+### Step 5: Visualize Generated Motion
+
+```bash
+# Create animated GIF/MP4 from generated motion
+python scripts/visualize_motion.py \
+    --input my_first_generation.npy \
+    --output my_first_generation.gif \
+    --grid \
+    --fps 30
+```
+
+This creates:
+- `my_first_generation.gif` - Animated skeleton video
+- `my_first_generation_frames.png` - Grid of key frames
+
+---
+
+## 🎬 Visualization
+
+### Visualize Motion Files
+
+Convert motion `.npy` files to animated skeleton videos:
+
+```bash
+# Basic usage - generates animated GIF
+python scripts/visualize_motion.py --input generated_motion.npy
+
+# With custom title and frame grid
+python scripts/visualize_motion.py \
+    --input generated_motion.npy \
+    --output my_motion.gif \
+    --title "HELLO HOW ARE YOU" \
+    --grid \
+    --fps 30
+
+# Specify reference BVH for skeleton structure
+python scripts/visualize_motion.py \
+    --input generated_motion.npy \
+    --bvh_path dataset/sentence_0001/sentence_0001.bvh
+```
+
+### Visualization Options
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--input` / `-i` | Input .npy motion file | Required |
+| `--output` / `-o` | Output video path | `<input>.mp4` |
+| `--bvh_path` | Reference BVH for skeleton | Auto-detected |
+| `--norm_path` | Normalization.npz (if needed) | None |
+| `--fps` | Frame rate | 30 |
+| `--title` | Video title | Filename |
+| `--grid` | Also save frame grid PNG | False |
+| `--grid_frames` | Frames in grid | 9 |
+
+### Python API
+
+```python
+from scripts.visualize_motion import (
+    load_motion_features,
+    create_animation,
+    create_frame_grid
+)
+from quantization.test_rvq_vae import reconstruct_positions_from_motion_process_features
+
+# Load motion
+features = load_motion_features("generated_motion.npy")
+
+# Reconstruct 3D positions
+positions, hierarchy, joint_names = reconstruct_positions_from_motion_process_features(
+    features, 
+    bvh_path="dataset/sentence_0001/sentence_0001.bvh"
+)
+
+# Create animation
+create_animation(positions, hierarchy, joint_names, "output.gif", fps=30)
+
+# Create frame grid
+create_frame_grid(positions, hierarchy, "frames.png", num_frames=9)
+```
+
 ---
 
 ## 🔄 Preprocessing: BVH to Features
@@ -304,6 +384,8 @@ KaggleXsignvrse/
 │   ├── motion_process.py        # BVH → Motion features extraction
 │   ├── skeleton.py              # Skeleton forward kinematics
 │   └── quaternion.py            # Quaternion utilities
+├── scripts/
+│   └── visualize_motion.py      # Motion → Animated GIF/MP4
 ├── quantization/
 │   ├── encoder_rvq_vae.py       # RVQ-VAE model
 │   ├── train_rvq_vae.py         # Training script
