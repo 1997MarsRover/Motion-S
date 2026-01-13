@@ -30,6 +30,7 @@ from torch.utils.tensorboard import SummaryWriter
 from pathlib import Path
 from tqdm import tqdm
 from datetime import datetime
+from typing import Optional
 import gc
 import wandb
 from functools import partial
@@ -41,6 +42,8 @@ from quantization.encoder_rvq_vae import RVQVAE, encode_motion_to_tokens
 from transformer.mask_transformer import MaskTransformer, lengths_to_mask
 from transformer.residual_transformer import ResidualTransformer
 from transformer.dataset import parse_metadata
+from transformer.eval_wrapper import EvaluationWrapper
+ 
 
 
 def set_seed(seed: int = 42):
@@ -309,45 +312,47 @@ def train_epoch(
         res_acc_val = 0.0
         if train_residual and residual_model is not None and vq_model is not None:
             # Randomly decide whether to train residual this batch
-            if random.random() < residual_prob:
-                residual_optimizer.zero_grad()
-                
-                # Randomly select a residual layer to train (1 to num_quantizers-1)
-                num_quantizers = len(all_layer_tokens)
-                layer_idx = random.randint(1, num_quantizers - 1)
-                
-                # Previous layers (0 to layer_idx-1)
-                prev_layer_tokens = all_layer_tokens[:layer_idx]
-                # Target layer
-                target_tokens = all_layer_tokens[layer_idx]
-                
-                # Forward pass
-                res_loss, res_pred_ids, res_acc = residual_model(
-                    prev_layer_tokens=prev_layer_tokens,
-                    target_tokens=target_tokens,
-                    layer_idx=layer_idx,
-                    texts=texts,
-                    m_lens=lengths,
-                    vq_model=vq_model
-                )
-                
-                res_loss.backward()
-                torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
-                residual_optimizer.step()
-                
-                total_res_loss += res_loss.item()
-                total_res_acc += res_acc
-                num_res_batches += 1
-                res_loss_val = res_loss.item()
-                res_acc_val = res_acc
-        
+            # if random.random() < residual_prob:
+            residual_optimizer.zero_grad()
+            
+            # Randomly select a residual layer to train (1 to num_quantizers-1)
+            num_quantizers = len(all_layer_tokens)
+            layer_idx = random.randint(1, num_quantizers - 1)
+            
+            # Previous layers (0 to layer_idx-1)
+            prev_layer_tokens = all_layer_tokens[:layer_idx]
+            # Target layer
+            target_tokens = all_layer_tokens[layer_idx]
+            
+            # Forward pass
+            res_loss, res_pred_ids, res_acc = residual_model(
+                prev_layer_tokens=prev_layer_tokens,
+                target_tokens=target_tokens,
+                layer_idx=layer_idx,
+                texts=texts,
+                m_lens=lengths,
+                vq_model=vq_model
+            )
+            
+            res_loss.backward()
+            torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
+            residual_optimizer.step()
+            
+            total_res_loss += res_loss.item()
+            total_res_acc += res_acc
+            num_res_batches += 1
+            res_loss_val = res_loss.item()
+            res_acc_val = res_acc
+    
         # Update progress bar
-        pbar.set_postfix({
+        postfix = {
             'loss': f'{base_loss.item():.4f}',
-            'acc': f'{acc:.4f}',
-            'res_loss': f'{res_loss_val:.4f}' if res_loss_val > 0 else 'N/A',
-            'res_acc': f'{res_acc_val:.4f}' if res_acc_val > 0 else 'N/A'
-        })
+            'acc': f'{acc:.4f}'
+        }
+        if res_loss_val > 0:
+            postfix['res_loss'] = f'{res_loss_val:.4f}'
+            postfix['res_acc'] = f'{res_acc_val:.4f}'
+        pbar.set_postfix(postfix)
         
         # Log batch metrics to wandb
         if batch_idx % 10 == 0:
@@ -565,6 +570,221 @@ def validate(
     return metrics
 
 
+@torch.no_grad()
+def evaluate_comprehensive(
+    model: MaskTransformer,
+    dataloader: DataLoader,
+    vq_model: RVQVAE,
+    evaluator: EvaluationWrapper,
+    mean: np.ndarray,
+    std: np.ndarray,
+    device: str,
+    epoch: int,
+    writer: SummaryWriter = None,
+    residual_model: ResidualTransformer = None,
+    num_samples: int = 500,
+    timesteps: int = 10,
+    cond_scale: float = 4.0,
+    temperature: float = 1.0,
+    residual_start_epoch: int = 0
+) -> dict:
+    """
+    Comprehensive evaluation with industry-standard metrics.
+    
+    Metrics computed:
+    - FID: Distribution similarity to real motions (Lower ↓ better)
+    - Diversity: Average pairwise distance between motions (Higher ↑ better)
+    - R-Precision (Top-1/2/3): Text-motion retrieval accuracy (Higher ↑ better)
+    - Matching Score: Distance between paired text-motion (Lower ↓ better)
+    - Multimodality: Variation from same text prompt (Higher ↑ better)
+    
+    Args:
+        model: MaskTransformer model
+        dataloader: Validation dataloader
+        vq_model: RVQ-VAE model for decoding
+        evaluator: EvaluationWrapper instance
+        mean: Normalization mean
+        std: Normalization std
+        device: Device to run on
+        epoch: Current epoch
+        writer: TensorBoard writer
+        residual_model: Optional ResidualTransformer
+        num_samples: Number of samples to evaluate
+        timesteps: Number of demasking steps
+        cond_scale: Classifier-free guidance scale
+        temperature: Sampling temperature
+    
+    Returns:
+        Dictionary with all metrics
+    """
+    model.eval()
+    vq_model.eval()
+    if residual_model is not None:
+        residual_model.eval()
+    
+    generated_motions = []
+    real_motions = []
+    all_texts = []
+    gen_lengths = []
+    real_lengths = []
+    
+    samples_collected = 0
+    motion_dim = evaluator.motion_dim
+    
+    print(f"\n{'='*60}")
+    print(f"Comprehensive Evaluation (Epoch {epoch})")
+    print(f"{'='*60}")
+    print(f"Generating {num_samples} samples...")
+    
+    for batch_idx, (texts, tokens, lengths) in enumerate(tqdm(dataloader, desc="Generating samples")):
+        if samples_collected >= num_samples:
+            break
+        
+        tokens = tokens.to(device)
+        lengths = lengths.to(device)
+        
+        batch_size = len(texts)
+        
+        # Generate motions
+        try:
+            # Generate base layer tokens
+            gen_tokens = model.generate(
+                texts=texts,
+                m_lens=lengths,
+                timesteps=timesteps,
+                cond_scale=cond_scale,
+                temperature=temperature
+            )
+            
+            # Generate residual layers if model available
+            if residual_model is not None and epoch >= residual_start_epoch:
+                all_layer_tokens = [gen_tokens]
+                num_quantizers = vq_model.rvq.num_quantizers
+                
+                for layer_idx in range(1, num_quantizers):
+                    layer_tokens = residual_model.generate_layer(
+                        prev_layer_tokens=all_layer_tokens,
+                        layer_idx=layer_idx,
+                        texts=texts,
+                        m_lens=lengths,
+                        vq_model=vq_model,
+                        cond_scale=5.0,
+                        temperature=1.0
+                    )
+                    all_layer_tokens.append(layer_tokens)
+                
+                # Get valid token range
+                max_token_id = vq_model.rvq.quantizers[0].num_embeddings - 1
+
+                # Decode all layers
+                all_layer_tokens = [torch.clamp(t, min=0, max=max_token_id) for t in all_layer_tokens]
+                gen_quantized = vq_model.rvq.quantize_from_tokens(all_layer_tokens)
+            else:
+                # Decode only base layer
+                gen_tokens = torch.clamp(gen_tokens, min=0, max=vq_model.rvq.quantizers[0].num_embeddings - 1)
+                gen_quantized = vq_model.rvq.quantize_from_tokens([gen_tokens])
+            
+            gen_motion = vq_model.decoder(gen_quantized)  # (B, D, N)
+            gen_motion = gen_motion.permute(0, 2, 1).cpu().numpy()  # (B, N, D)
+            
+            # Decode ground truth
+            if len(tokens.shape) == 3:
+                gt_tokens_list = [tokens[:, i, :] for i in range(tokens.shape[1])]
+            else:
+                gt_tokens_list = [tokens]
+            
+            gt_quantized = vq_model.rvq.quantize_from_tokens(gt_tokens_list)
+            gt_motion = vq_model.decoder(gt_quantized)
+            gt_motion = gt_motion.permute(0, 2, 1).cpu().numpy()
+            
+            # Denormalize
+            gen_motion = gen_motion * std + mean
+            gt_motion = gt_motion * std + mean
+            
+            # Collect samples
+            for i in range(batch_size):
+                if samples_collected >= num_samples:
+                    break
+                
+                # Get valid length (in motion frames)
+                token_len = lengths[i].item()
+                motion_len = token_len * vq_model.downsampling_ratio
+                
+                generated_motions.append(gen_motion[i, :motion_len])
+                real_motions.append(gt_motion[i, :motion_len])
+                all_texts.append(texts[i])
+                gen_lengths.append(motion_len)
+                real_lengths.append(motion_len)
+                
+                samples_collected += 1
+        
+        except Exception as e:
+            print(f"Warning: Generation failed for batch {batch_idx}: {e}")
+            continue
+    
+    if len(generated_motions) == 0:
+        print("No samples generated! Skipping comprehensive evaluation.")
+        return {}
+    
+    # Pad to same length
+    max_len = max(m.shape[0] for m in generated_motions)
+    
+    gen_padded = np.zeros((len(generated_motions), max_len, motion_dim))
+    real_padded = np.zeros((len(real_motions), max_len, motion_dim))
+    
+    for i, (gen, real) in enumerate(zip(generated_motions, real_motions)):
+        gen_padded[i, :gen.shape[0]] = gen
+        real_padded[i, :real.shape[0]] = real
+    
+    # Compute metrics
+    print("\nComputing evaluation metrics...")
+    eval_metrics = evaluator.evaluate(
+        generated_motions=gen_padded,
+        real_motions=real_padded,
+        texts=all_texts,
+        gen_lengths=np.array(gen_lengths),
+        real_lengths=np.array(real_lengths),
+        compute_multimodality=False
+    )
+    
+    # Print results
+    print(f"\n{'='*60}")
+    print("Evaluation Results:")
+    print(f"{'='*60}")
+    print(f"  FID:              {eval_metrics.fid:.4f} ↓ (lower is better)")
+    print(f"  Diversity:        {eval_metrics.diversity:.4f} ↑ (higher is better)")
+    print(f"  R-Precision Top1: {eval_metrics.r_precision_top1:.4f} ↑ (higher is better)")
+    print(f"  R-Precision Top2: {eval_metrics.r_precision_top2:.4f} ↑ (higher is better)")
+    print(f"  R-Precision Top3: {eval_metrics.r_precision_top3:.4f} ↑ (higher is better)")
+    print(f"  Matching Score:   {eval_metrics.matching_score:.4f} ↓ (lower is better)")
+    print(f"{'='*60}\n")
+    
+    # Convert to dict
+    metrics = eval_metrics.to_dict()
+    
+    # Log to TensorBoard
+    if writer:
+        writer.add_scalar('eval/fid', metrics['fid'], epoch)
+        writer.add_scalar('eval/diversity', metrics['diversity'], epoch)
+        writer.add_scalar('eval/r_precision_top1', metrics['r_precision_top1'], epoch)
+        writer.add_scalar('eval/r_precision_top2', metrics['r_precision_top2'], epoch)
+        writer.add_scalar('eval/r_precision_top3', metrics['r_precision_top3'], epoch)
+        writer.add_scalar('eval/matching_score', metrics['matching_score'], epoch)
+    
+    # Log to wandb
+    wandb.log({
+        'eval_fid': metrics['fid'],
+        'eval_diversity': metrics['diversity'],
+        'eval_r_precision_top1': metrics['r_precision_top1'],
+        'eval_r_precision_top2': metrics['r_precision_top2'],
+        'eval_r_precision_top3': metrics['r_precision_top3'],
+        'eval_matching_score': metrics['matching_score'],
+        'epoch': epoch
+    })
+    
+    return metrics
+
+
 def save_checkpoint(
     model: MaskTransformer,
     optimizer: torch.optim.Optimizer,
@@ -615,7 +835,7 @@ def main():
                         help="Number of attention heads")
     parser.add_argument("--dropout", type=float, default=0.1,
                         help="Dropout probability")
-    parser.add_argument("--cond_drop_prob", type=float, default=0.1,
+    parser.add_argument("--cond_drop_prob", type=float, default=0.2,
                         help="Probability of dropping text condition (for CFG)")
     parser.add_argument("--clip_version", type=str, default="ViT-B/32",
                         help="CLIP model version")
@@ -623,7 +843,7 @@ def main():
     # Training parameters
     parser.add_argument("--batch_size", type=int, default=64,
                         help="Training batch size")
-    parser.add_argument("--epochs", type=int, default=500,
+    parser.add_argument("--epochs", type=int, default=100,
                         help="Number of training epochs")
     parser.add_argument("--lr", type=float, default=2e-4,
                         help="Learning rate")
@@ -638,7 +858,7 @@ def main():
     parser.add_argument("--text_source", type=str, default="sentence",
                         choices=["sentence", "gloss"],
                         help="Text source for conditioning")
-    parser.add_argument("--max_token_len", type=int, default=200,
+    parser.add_argument("--max_token_len", type=int, default=500,
                         help="Maximum token sequence length")
     parser.add_argument("--min_token_len", type=int, default=6,
                         help="Minimum token sequence length")
@@ -656,6 +876,20 @@ def main():
                         help="Generate actual motions during validation (slower but more informative)")
     parser.add_argument("--val_motion_samples", type=int, default=10,
                         help="Number of batches to generate motions for during validation")
+    
+    # Comprehensive Evaluation parameters
+    parser.add_argument("--comprehensive_eval", action="store_true",
+                        help="Run comprehensive evaluation with FID, R-Precision, Diversity, etc.")
+    parser.add_argument("--eval_every", type=int, default=10,
+                        help="Run comprehensive evaluation every N epochs")
+    parser.add_argument("--eval_samples", type=int, default=500,
+                        help="Number of samples for comprehensive evaluation")
+    parser.add_argument("--eval_timesteps", type=int, default=10,
+                        help="Number of demasking timesteps for evaluation")
+    parser.add_argument("--eval_cond_scale", type=float, default=4.0,
+                        help="Classifier-free guidance scale for evaluation")
+    parser.add_argument("--eval_temperature", type=float, default=1.0,
+                        help="Sampling temperature for evaluation")
     
     # Residual Transformer parameters
     parser.add_argument("--train_residual", action="store_true",
@@ -676,6 +910,8 @@ def main():
                         help="Number of layers for residual transformer")
     parser.add_argument("--res_num_heads", type=int, default=6,
                         help="Number of attention heads for residual transformer")
+    parser.add_argument("--residual_start_epoch", type=int, default=50,
+                        help="Epoch to start training residual transformer")
     
     args = parser.parse_args()
     
@@ -796,10 +1032,10 @@ def main():
     
     print(f"Tokenized {len(token_data)} motion sequences")
     
-    # Keep VQ model in memory if we want motion generation during validation OR training residual transformer
-    keep_vq_model = args.validate_with_motions or args.train_residual
+    # Keep VQ model in memory if we want motion generation during validation, training residual transformer, or comprehensive evaluation
+    keep_vq_model = args.validate_with_motions or args.train_residual or args.comprehensive_eval
     if not keep_vq_model:
-        print("Clearing VQ model from memory (not needed for validation or residual training)...")
+        print("Clearing VQ model from memory (not needed for validation, residual training, or evaluation)...")
         del vq_model
         torch.cuda.empty_cache()
         gc.collect()
@@ -809,6 +1045,8 @@ def main():
             print("Keeping VQ model in memory for residual transformer training...")
         if args.validate_with_motions:
             print("Keeping VQ model in memory for motion generation during validation...")
+        if args.comprehensive_eval:
+            print("Keeping VQ model in memory for comprehensive evaluation...")
         vq_model.eval()  # Set to eval mode
         vq_model_for_training = vq_model
     
@@ -912,7 +1150,7 @@ def main():
         clip_version=args.clip_version,
         cond_drop_prob=args.cond_drop_prob,
         device=device,
-        max_seq_len=args.max_token_len
+        max_seq_len=args.max_token_len + 77  # Motion + CLIP text tokens
     ).to(device)
     
     # Count parameters
@@ -950,7 +1188,7 @@ def main():
             clip_version=args.clip_version,
             cond_drop_prob=args.cond_drop_prob,
             device=device,
-            max_seq_len=args.max_token_len,
+            max_seq_len=args.max_token_len + 77,  # Motion + CLIP text tokens
             share_weight=args.res_share_weight
         ).to(device)
         
@@ -1000,6 +1238,31 @@ def main():
     writer = SummaryWriter(output_dir / "logs")
     
     # ==================================================
+    # 6b. Create Evaluation Wrapper (if enabled)
+    # ==================================================
+    evaluator = None
+    if args.comprehensive_eval:
+        print("\n" + "="*50)
+        print("Creating Evaluation Wrapper...")
+        print("="*50)
+        
+        evaluator = EvaluationWrapper(
+            motion_dim=input_dim,
+            feature_dim=512,
+            shared_dim=256,
+            device=device
+        )
+        
+        # Save evaluator config
+        evaluator_config = {
+            'motion_dim': input_dim,
+            'feature_dim': 512,
+            'shared_dim': 256
+        }
+        with open(output_dir / "evaluator_config.json", 'w') as f:
+            json.dump(evaluator_config, f, indent=2)
+    
+    # ==================================================
     # 7. Training loop
     # ==================================================
     print("\n" + "="*50)
@@ -1007,8 +1270,14 @@ def main():
     print("="*50)
     
     best_val_loss = float('inf')
+    best_fid = float('inf')
     
     for epoch in range(1, args.epochs + 1):
+        # Determine if we should train residual this epoch
+        train_residual = args.train_residual and epoch >= args.residual_start_epoch
+        if args.train_residual and epoch == args.residual_start_epoch:
+            print(f"\n*** Starting Residual Transformer training at epoch {epoch} ***")
+
         # Train
         train_metrics = train_epoch(
             base_model=model,
@@ -1022,7 +1291,7 @@ def main():
             residual_optimizer=residual_optimizer,
             residual_scheduler=residual_scheduler,
             vq_model=vq_model_for_training,
-            train_residual=args.train_residual,
+            train_residual=train_residual,
             residual_prob=args.res_prob
         )
         
@@ -1041,6 +1310,46 @@ def main():
         if 'residual_loss' in train_metrics:
             print(f"  Train (Res) - Loss: {train_metrics['residual_loss']:.4f}, Acc: {train_metrics['residual_accuracy']:.4f}")
         print(f"  Val   - Loss: {val_metrics['loss']:.4f}, Acc: {val_metrics['accuracy']:.4f}")
+        
+        # ==================================================
+        # Comprehensive Evaluation (if enabled)
+        # ==================================================
+        eval_metrics = None
+        if args.comprehensive_eval and evaluator is not None:
+            if epoch % args.eval_every == 0 or epoch == 1:
+                eval_metrics = evaluate_comprehensive(
+                    model=model,
+                    dataloader=val_loader,
+                    vq_model=vq_model_for_training,
+                    evaluator=evaluator,
+                    mean=mean,
+                    std=std,
+                    device=device,
+                    epoch=epoch,
+                    writer=writer,
+                    residual_model=residual_model,
+                    num_samples=args.eval_samples,
+                    timesteps=args.eval_timesteps,
+                    cond_scale=args.eval_cond_scale,
+                    temperature=args.eval_temperature,
+                    residual_start_epoch=args.residual_start_epoch
+                )
+                
+                # Save best model based on FID
+                if eval_metrics and eval_metrics.get('fid', float('inf')) < best_fid:
+                    best_fid = eval_metrics['fid']
+                    checkpoint_data = {
+                        'epoch': epoch,
+                        'model_state_dict': model.state_dict(),
+                        'optimizer_state_dict': optimizer.state_dict(),
+                        'metrics': {'train': train_metrics, 'val': val_metrics, 'eval': eval_metrics}
+                    }
+                    if residual_model is not None:
+                        checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
+                        checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+                    
+                    torch.save(checkpoint_data, str(output_dir / "best_fid_model.pth"))
+                    print(f"  New best FID model saved! (FID: {best_fid:.4f})")
         
         # Save checkpoint
         if epoch % args.save_every == 0:

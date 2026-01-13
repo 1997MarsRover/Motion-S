@@ -156,12 +156,15 @@ def calculate_R_precision(embedding1: np.ndarray, embedding2: np.ndarray,
 def calculate_matching_score(embedding1: np.ndarray, embedding2: np.ndarray, 
                             sum_all: bool = False) -> float:
     """
-    Calculate matching score (average distance between paired embeddings).
+    Calculate matching score using trace of distance matrix (MoMask-compatible).
+    
+    This computes the trace of the distance matrix, which is the sum of
+    distances between paired (text[i], motion[i]) embeddings.
     
     Args:
         embedding1: (N, D) text embeddings
         embedding2: (N, D) motion embeddings
-        sum_all: If True, return sum; else return mean
+        sum_all: If True, return sum (for batch accumulation); else return mean
     
     Returns:
         Matching score (lower is better)
@@ -170,11 +173,15 @@ def calculate_matching_score(embedding1: np.ndarray, embedding2: np.ndarray,
     assert embedding1.shape[0] == embedding2.shape[0]
     assert embedding1.shape[1] == embedding2.shape[1]
     
-    dist = linalg.norm(embedding1 - embedding2, axis=1)
+    # MoMask approach: trace of distance matrix = sum of diagonal elements
+    # The diagonal contains distances between matched pairs
+    dist_matrix = euclidean_distance_matrix(embedding1, embedding2)
+    matching_score = np.trace(dist_matrix)  # Sum of diagonal elements
+    
     if sum_all:
-        return dist.sum(axis=0)
+        return matching_score
     else:
-        return dist.mean()
+        return matching_score / embedding1.shape[0]
 
 
 def calculate_diversity(activation: np.ndarray, diversity_times: int = 300) -> float:
@@ -189,9 +196,12 @@ def calculate_diversity(activation: np.ndarray, diversity_times: int = 300) -> f
         Diversity score (higher is better)
     """
     assert len(activation.shape) == 2
-    assert activation.shape[0] > diversity_times
     
     num_samples = activation.shape[0]
+    
+    # Handle edge case: adjust diversity_times if not enough samples (MoMask approach)
+    if num_samples <= diversity_times:
+        diversity_times = max(num_samples // 2, 10)
     
     first_indices = np.random.choice(num_samples, diversity_times, replace=False)
     second_indices = np.random.choice(num_samples, diversity_times, replace=False)
@@ -211,9 +221,12 @@ def calculate_multimodality(activation: np.ndarray, multimodality_times: int = 1
         Multimodality score (higher is better)
     """
     assert len(activation.shape) == 3
-    assert activation.shape[1] > multimodality_times
     
     num_per_sent = activation.shape[1]
+    
+    # Handle edge case: adjust if not enough samples per text
+    if num_per_sent <= multimodality_times:
+        multimodality_times = max(num_per_sent // 2, 2)
     
     first_dices = np.random.choice(num_per_sent, multimodality_times, replace=False)
     second_dices = np.random.choice(num_per_sent, multimodality_times, replace=False)
@@ -361,10 +374,10 @@ def compute_diversity_metric(generated_motions: List[np.ndarray],
 def compute_r_precision_metric(generated_motions: List[np.ndarray],
                                texts: List[str],
                                text_embeddings: np.ndarray,
-                               motion_embeddings: np.ndarray,
                                feature_extractor: MotionFeatureExtractor,
                                lengths: Optional[List[int]] = None,
-                               top_k: int = 3) -> Tuple[float, float, float]:
+                               top_k: int = 3,
+                               motion_embeddings: Optional[np.ndarray] = None) -> Tuple[float, float, float]:
     """
     Compute R-Precision (Top-1, Top-2, Top-3).
     
@@ -372,10 +385,10 @@ def compute_r_precision_metric(generated_motions: List[np.ndarray],
         generated_motions: List of (T, D) generated motion sequences
         texts: List of text prompts
         text_embeddings: (N, D) text embeddings (from CLIP or similar)
-        motion_embeddings: (N, D) motion embeddings (from feature extractor)
         feature_extractor: MotionFeatureExtractor instance
         lengths: List of sequence lengths
         top_k: Maximum k for R-Precision
+        motion_embeddings: (N, D) pre-computed motion embeddings (optional, will be computed if not provided)
     
     Returns:
         Tuple of (top1, top2, top3) precision scores

@@ -288,9 +288,9 @@ Motion Input (B, 668, N)
          │
          ▼ (B, 256, N/4)
 ┌─────────────────────┐
-│  Residual Vector    │  ←── 6 quantizer layers (V+1 = 6)
+│  Residual Vector    │  ←── V+1 quantizer layers (V+1 = 6)
 │   Quantization      │      Each with 512-code codebook
-│    (6 layers)       │      Uses EMA updates for stability
+│    (V+1 layers)       │      Uses EMA updates for stability
 └─────────────────────┘
          │
          ▼ (B, 256, N/4)

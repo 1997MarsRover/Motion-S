@@ -166,6 +166,13 @@ class TextProjector(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(latent_dim, latent_dim)
         )
+        self.apply(self._init_weights)
+
+    def _init_weights(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.xavier_uniform_(module.weight)
+            if module.bias is not None:
+                nn.init.constant_(module.bias, 0)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.projector(x)
@@ -190,5 +197,6 @@ if __name__ == "__main__":
     # Test token embeddings
     token_embeddings, mask = encoder.encode_text_tokens(texts)
     print(f"Token embeddings shape: {token_embeddings.shape}")
+    print(f"Token embeddings dtype: {mask}")
     print(f"Attention mask shape: {mask.shape}")
 

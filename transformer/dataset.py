@@ -102,11 +102,12 @@ class SignMotionDataset(Dataset):
             metadata_path = self.metadata_dir / sid / "metadata.txt"
             
             if motion_path.exists() and metadata_path.exists():
-                # Check motion length
+                # Check motion length using mmap to avoid loading into RAM
                 try:
-                    motion = np.load(motion_path)
+                    motion = np.load(motion_path, mmap_mode='r')
                     if len(motion) >= self.min_motion_length:
                         valid_ids.append(sid)
+                    del motion  # Release mmap
                 except Exception as e:
                     print(f"Warning: Failed to load {motion_path}: {e}")
                     continue
@@ -249,9 +250,11 @@ def prepare_dataloaders(
         metadata_path = metadata_dir / sid / "metadata.txt"
         if metadata_path.exists():
             try:
-                motion = np.load(f)
+                # Use mmap to check length without loading into RAM
+                motion = np.load(f, mmap_mode='r')
                 if len(motion) >= min_motion_length:
                     all_ids.append(sid)
+                del motion  # Release mmap
             except:
                 continue
     

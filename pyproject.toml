@@ -26,6 +26,7 @@ dependencies = [
     "torch>=2.9.0",
     "torchvision>=0.24.0",
     "tqdm>=4.67.1",
+    "upc-pymotion>=0.2.3",
     "wandb>=0.23.1",
 ]
 

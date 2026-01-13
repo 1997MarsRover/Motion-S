@@ -98,6 +98,10 @@ def load_models(
     print("RVQ-VAE loaded!")
     
     # Create and load transformer
+    # max_seq_len must match training: max_token_len + 77 (CLIP text tokens)
+    max_token_len = train_args.get('max_token_len', 500)
+    max_seq_len = max_token_len + 77
+    
     transformer = MaskTransformer(
         num_tokens=num_embeddings,
         code_dim=latent_dim_vq,
@@ -110,7 +114,7 @@ def load_models(
         clip_version=train_args.get('clip_version', 'ViT-B/32'),
         cond_drop_prob=0.0,  # No condition dropout during inference
         device=device,
-        max_seq_len=train_args.get('max_token_len', 80)
+        max_seq_len=max_seq_len
     )
     transformer.load_state_dict(trans_ckpt['model_state_dict'])
     transformer.to(device)

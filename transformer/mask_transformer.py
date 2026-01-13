@@ -160,7 +160,7 @@ class MaskTransformer(nn.Module):
         clip_version: str = "ViT-B/32",
         cond_drop_prob: float = 0.1,
         device: str = "cuda",
-        max_seq_len: int = 100
+        max_seq_len: int = 600
     ):
         """
         Args:
@@ -305,11 +305,9 @@ class MaskTransformer(nn.Module):
         cond = cond_emb.permute(1, 0, 2)  # (text_len, B, latent_dim)
         
         # Add positional encoding
-        x = self.pos_encoder(x)
-        cond = self.pos_encoder(cond)
-        
-        # Concatenate text and motion (in-context conditioning)
+        # Combined positional encoding to avoid collision between text and motion
         xseq = torch.cat([cond, x], dim=0)  # (text_len + seq_len, B, latent_dim)
+        xseq = self.pos_encoder(xseq)
         
         # Create combined padding mask
         padding_mask = torch.cat([cond_padding_mask, motion_padding_mask], dim=1)  # (B, text_len + seq_len)

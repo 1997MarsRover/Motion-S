@@ -111,7 +111,7 @@ class VectorQuantizer(nn.Module):
         # inputs: (B, d, n) - reshape to (B*n, d) for quantization
         B, d, n = inputs.shape
         flat_input = inputs.permute(0, 2, 1).contiguous()  # (B, n, d)
-        flat_input = flat_input.view(-1, d)  # (B*n, d)
+        flat_input = flat_input.reshape(-1, d)  # (B*n, d)
         
         # Calculate distances to codebook entries
         distances = (torch.sum(flat_input**2, dim=1, keepdim=True) 
@@ -123,7 +123,7 @@ class VectorQuantizer(nn.Module):
         
         # Quantize: replace with nearest codebook entry
         quantized = self.embedding[:, encoding_indices].t()  # (B*n, d)
-        quantized = quantized.view(B, n, d).permute(0, 2, 1)  # (B, d, n)
+        quantized = quantized.reshape(B, n, d).permute(0, 2, 1)  # (B, d, n)
         
         # Straight-through estimator: use quantized in forward, gradients pass through inputs
         quantized_st = inputs + (quantized - inputs).detach()
@@ -160,7 +160,7 @@ class VectorQuantizer(nn.Module):
                 self.embedding.copy_(embed_normalized)
         
         # Reshape encoding_indices back to (B, n)
-        encoding_indices = encoding_indices.view(B, n)
+        encoding_indices = encoding_indices.reshape(B, n)
         
         return quantized_st, encoding_indices, loss
 
@@ -263,9 +263,9 @@ class ResidualVectorQuantizer(nn.Module):
             # token_seq: (B, n) with indices in [0, num_embeddings-1]
             # embedding: (d, num_embeddings)
             # We want: (B, d, n)
-            flat_tokens = token_seq.view(-1)  # (B*n,)
+            flat_tokens = token_seq.reshape(-1)  # (B*n,)
             quantized_flat = self.quantizers[v].embedding[:, flat_tokens]  # (d, B*n)
-            quantized = quantized_flat.view(d, B, n).permute(1, 0, 2)  # (B, d, n)
+            quantized = quantized_flat.reshape(d, B, n).permute(1, 0, 2)  # (B, d, n)
             
             quantized_codes.append(quantized)
         

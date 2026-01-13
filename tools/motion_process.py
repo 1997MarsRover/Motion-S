@@ -36,8 +36,8 @@ from tqdm import tqdm
 import logging
 
 # Simple imports
-from quaternion import *
-from skeleton import Skeleton
+from tools.quaternion import *
+from tools.skeleton import Skeleton
 
 
 # Import pymotion for BVH loading
@@ -476,7 +476,7 @@ def process_bvh_motion(filepath, now_fps=30, target_fps=30, feet_thre=0.11,
     return data
 
 
-def batch_process_stitched_bvh(src_root, tgt_root, now_fps=24, target_fps=30,
+def batch_process_bvh(src_root, tgt_root, now_fps=24, target_fps=30,
                                feet_thre=0.11, shift_one_frame=False, overwrite=False):
     """
     Process stitched BVH files from dataset folder structure.
@@ -689,7 +689,7 @@ if __name__ == "__main__":
     if args.mode == 'stitched':
         # Process stitched BVH files from dataset folder structure
         # Expected: dataset/1630/1630.bvh, dataset/1885/1885.bvh, etc.
-        batch_process_stitched_bvh(
+        batch_process_bvh(
             src_root=args.src,
             tgt_root=args.tgt,
             now_fps=args.now_fps,
