@@ -13,7 +13,7 @@ def add_hierarchy_to_bvh():
     
     # Paths
     hierarchy_file = script_dir / "hierarchy.txt"
-    motion_s_dir = project_root / "motion-s"
+    motion_s_dir = project_root / "motio"
     
     # Check if hierarchy.txt exists
     if not hierarchy_file.exists():
