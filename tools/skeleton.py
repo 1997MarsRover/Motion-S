@@ -1,4 +1,4 @@
-from tools.quaternion import *
+from quaternion import *
 import numpy
 import torch
 
