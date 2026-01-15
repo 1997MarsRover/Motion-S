@@ -36,8 +36,8 @@ from tqdm import tqdm
 import logging
 
 # Simple imports
-from tools.quaternion import *
-from tools.skeleton import Skeleton
+from quaternion import *
+from skeleton import Skeleton
 
 
 # Import pymotion for BVH loading
