@@ -890,6 +890,8 @@ def main():
                         help="Classifier-free guidance scale for evaluation")
     parser.add_argument("--eval_temperature", type=float, default=1.0,
                         help="Sampling temperature for evaluation")
+    parser.add_argument("--alignment_model_path", type=str, default=None,
+                        help="Path to trained text-motion alignment model for meaningful R-Precision/Matching metrics")
     
     # Residual Transformer parameters
     parser.add_argument("--train_residual", action="store_true",
@@ -1208,11 +1210,15 @@ def main():
     )
     
     # Warmup + cosine decay
+    # Note: LambdaLR computes LR as base_lr * lr_lambda(last_epoch+1) after each step()
+    # With last_epoch=-1 (default), initial LR = base_lr * lr_lambda(0)
+    # We ensure warmup starts from a small positive value to avoid LR=0 at epoch 0
     def lr_lambda(epoch):
         if epoch < args.warmup_epochs:
-            return epoch / args.warmup_epochs
+            # Linear warmup from 1% to 100% of base_lr
+            return max((epoch + 1) / (args.warmup_epochs + 1), 0.01)
         else:
-            progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+            progress = (epoch - args.warmup_epochs) / max(args.epochs - args.warmup_epochs, 1)
             return 0.5 * (1 + np.cos(np.pi * progress))
     
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
@@ -1227,9 +1233,10 @@ def main():
         
         def res_lr_lambda(epoch):
             if epoch < args.warmup_epochs:
-                return epoch / args.warmup_epochs
+                # Linear warmup from 1% to 100% of base_lr
+                return max((epoch + 1) / (args.warmup_epochs + 1), 0.01)
             else:
-                progress = (epoch - args.warmup_epochs) / (args.epochs - args.warmup_epochs)
+                progress = (epoch - args.warmup_epochs) / max(args.epochs - args.warmup_epochs, 1)
                 return 0.5 * (1 + np.cos(np.pi * progress))
         
         residual_scheduler = torch.optim.lr_scheduler.LambdaLR(residual_optimizer, res_lr_lambda)
@@ -1252,6 +1259,15 @@ def main():
             shared_dim=256,
             device=device
         )
+        
+        # Load alignment model if provided (enables meaningful R-Precision/Matching metrics)
+        if args.alignment_model_path and os.path.exists(args.alignment_model_path):
+            evaluator.load_alignment_model(args.alignment_model_path)
+        else:
+            print("\n⚠️  No alignment model provided or found.")
+            print("   R-Precision and Matching Score metrics will be unreliable.")
+            print("   Train alignment model with: python transformer/train_text_motion_align.py")
+            print("   Then add: --alignment_model_path models/text_motion_align_best.pth\n")
         
         # Save evaluator config
         evaluator_config = {
