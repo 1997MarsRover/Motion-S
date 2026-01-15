@@ -638,7 +638,7 @@ class EvaluationWrapper:
         """
         metrics = EvaluationMetrics()
         
-        # 1. Extract motion features
+        # 1. Extract motion features (for FID and Diversity)
         print("  Extracting generated motion features...")
         gen_features = self.extract_motion_features(
             generated_motions, gen_lengths, batch_size
@@ -657,30 +657,63 @@ class EvaluationWrapper:
         print("  Computing Diversity...")
         metrics.diversity = self.compute_diversity(gen_features)
         
-        # 4. Encode texts
-        print("  Encoding texts...")
-        text_features = self.encode_texts(texts, batch_size)
+        # 4. Compute R-Precision and Matching Score
+        # Use trained alignment model if available (CRITICAL for meaningful metrics!)
+        if self.alignment_model_loaded:
+            print("  Computing R-Precision & Matching Score using TRAINED alignment model...")
+            
+            # Process in batches to avoid OOM
+            all_text_embeddings = []
+            all_motion_embeddings = []
+            
+            for i in range(0, len(texts), batch_size):
+                batch_texts = texts[i:i+batch_size]
+                batch_motions = torch.from_numpy(generated_motions[i:i+batch_size]).float().to(self.device)
+                batch_lengths = None
+                if gen_lengths is not None:
+                    batch_lengths = torch.from_numpy(gen_lengths[i:i+batch_size]).long().to(self.device)
+                
+                # Get embeddings from trained alignment model
+                text_emb, motion_emb = self.alignment_model.get_co_embeddings(
+                    batch_texts, batch_motions, batch_lengths
+                )
+                
+                all_text_embeddings.append(text_emb.cpu().numpy())
+                all_motion_embeddings.append(motion_emb.cpu().numpy())
+            
+            text_shared = np.concatenate(all_text_embeddings, axis=0)
+            motion_shared = np.concatenate(all_motion_embeddings, axis=0)
+            
+        else:
+            # Fall back to untrained projections (WARNING: metrics will be meaningless!)
+            print("  WARNING: No alignment model loaded! R-Precision & Matching Score will be MEANINGLESS.")
+            print("  Train an alignment model: python transformer/train_text_motion_align.py")
+            print("  Then load it: evaluator.load_alignment_model('path/to/model.pth')")
+            
+            # Encode texts via CLIP
+            print("  Encoding texts...")
+            text_features = self.encode_texts(texts, batch_size)
+            
+            # Project to shared space using untrained encoder
+            print("  Projecting to shared space (UNTRAINED)...")
+            gen_features_torch = torch.from_numpy(gen_features).float().to(self.device)
+            text_features_torch = torch.from_numpy(text_features).float().to(self.device)
+            
+            motion_shared = self.text_motion_encoder.encode_motion(gen_features_torch).cpu().numpy()
+            text_shared = self.text_motion_encoder.encode_text(text_features_torch).cpu().numpy()
         
-        # 5. Project to shared space for R-Precision and Matching
-        print("  Projecting to shared space...")
-        gen_features_torch = torch.from_numpy(gen_features).float().to(self.device)
-        text_features_torch = torch.from_numpy(text_features).float().to(self.device)
-        
-        motion_shared = self.text_motion_encoder.encode_motion(gen_features_torch).cpu().numpy()
-        text_shared = self.text_motion_encoder.encode_text(text_features_torch).cpu().numpy()
-        
-        # 6. Compute R-Precision
+        # 5. Compute R-Precision
         print("  Computing R-Precision...")
         top1, top2, top3 = self.compute_r_precision(motion_shared, text_shared)
         metrics.r_precision_top1 = top1
         metrics.r_precision_top2 = top2
         metrics.r_precision_top3 = top3
         
-        # 7. Compute Matching Score
+        # 6. Compute Matching Score
         print("  Computing Matching Score...")
         metrics.matching_score = self.compute_matching_score(motion_shared, text_shared)
         
-        # 8. Compute Multimodality (if requested)
+        # 7. Compute Multimodality (if requested)
         if compute_multimodality and motions_per_text is not None and motions_per_text > 1:
             print("  Computing Multimodality...")
             num_texts = len(texts) // motions_per_text
