@@ -352,8 +352,6 @@ class EvaluationWrapper:
         print(f"  - Motion dim: {motion_dim}")
         print(f"  - Feature dim: {feature_dim}")
         print(f"  - Shared dim: {shared_dim}")
-        print(f"  ⚠️  Alignment model NOT loaded - R-Precision/Matching will be random")
-        print(f"Load with: evaluator.load_alignment_model('models/text_motion_align_best.pth')")
     
     def _ensure_text_encoder(self):
         """Lazy initialization of text encoder."""
