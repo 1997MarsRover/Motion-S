@@ -125,30 +125,38 @@ MotionDecoder(
 )
 ```
 
-**Architecture:**
-- Input: `(B, latent_dim, n)` - Latent representation
-- Layers: Stacked 1D transposed convolutions with stride=2 for upsampling
-- Activation: ReLU + BatchNorm (except final layer)
-- Output: `(B, D_POSE, N)` - Reconstructed motion
-
-### Training Details
-
-#### Loss Function
-- **MSE Loss**: Mean Squared Error between input and reconstructed motion
-- Computed on all frames (padding is handled automatically)
-
-#### Optimizer
-- **Adam** optimizer with learning rate 2e-4
-- Joint optimization of encoder and decoder parameters
-
-#### Data Handling
-- **Variable-length sequences**: Handled with padding in collate function
-- **Padding**: Sequences are padded to be divisible by `downsampling_ratio`
-- **Shuffling**: DataLoader shuffles sequences for training
-
 ## Quantization
 
 ```python
 uv run quantization/train_rvq_vae.py     --batch_summary data/batch_summary.npz     --output_dir models     --num_quantizers 6     --num_embeddings 512     --batch_size 16     --num_epochs 100     --learning_rate 2e-4
 ```
 
+## Transformers
+
+Train Mask for 500 epochs
+
+```bash
+uv run python -m transformer.train_transformer \
+    --vq_path models/rvq_vae_best.pth \
+    --epochs 500 \
+    --use_amp \
+    --batch_size 64 \
+    --gradient_accumulation_steps 2 \
+    --num_workers 4 \
+    --output_dir transformer_checkpoints
+```
+
+Train the residual after for also 500 epochs
+
+```bash
+uv run python -m transformer.train_transformer \
+    --vq_path models/rvq_vae_best.pth \
+    --train_residual_only \
+    --mask_checkpoint transformer_checkpoints/best_model.pth \
+    --residual_epochs 500 \
+    --use_amp \
+    --batch_size 64 \
+    --gradient_accumulation_steps 2 \
+    --num_workers 4 \
+    --output_dir residual_checkpoints
+```
