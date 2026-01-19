@@ -27,6 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torch.cuda.amp import autocast, GradScaler
 from pathlib import Path
 from tqdm import tqdm
 from datetime import datetime
@@ -247,7 +248,11 @@ def train_epoch(
     residual_scheduler = None,
     vq_model: Optional[RVQVAE] = None,
     train_residual: bool = False,
-    residual_prob: float = 0.5
+    residual_prob: float = 0.5,
+    use_amp: bool = False,
+    scaler: Optional[GradScaler] = None,
+    gradient_accumulation_steps: int = 1,
+    train_residual_only: bool = False
 ) -> dict:
     """
     Train for one epoch.
@@ -266,8 +271,16 @@ def train_epoch(
         vq_model: RVQ-VAE model (needed for residual transformer)
         train_residual: Whether to train residual transformer
         residual_prob: Probability of training residual transformer per batch
+        use_amp: Whether to use automatic mixed precision
+        scaler: GradScaler for AMP
+        gradient_accumulation_steps: Number of steps to accumulate gradients
+        train_residual_only: If True, only train residual transformer (skip base)
     """
-    base_model.train()
+    if not train_residual_only:
+        base_model.train()
+    else:
+        base_model.eval()  # Keep base model frozen in residual-only mode
+    
     if residual_model is not None:
         residual_model.train()
     
@@ -278,11 +291,15 @@ def train_epoch(
     num_batches = 0
     num_res_batches = 0
     
+    # For gradient accumulation
+    accumulated_loss = 0.0
+    accumulated_res_loss = 0.0
+    
     pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
     
     for batch_idx, (texts, tokens, lengths) in enumerate(pbar):
-        tokens = tokens.to(device)
-        lengths = lengths.to(device)
+        tokens = tokens.to(device, non_blocking=True)
+        lengths = lengths.to(device, non_blocking=True)
         
         # Handle multi-layer tokens: (B, num_quantizers, seq_len) or (B, seq_len)
         if len(tokens.shape) == 3:
@@ -294,27 +311,44 @@ def train_epoch(
             base_tokens = tokens
             all_layer_tokens = [tokens]
         
-        # Train base transformer
-        base_optimizer.zero_grad()
+        # Determine if we should update weights this step (gradient accumulation)
+        is_accumulation_step = (batch_idx + 1) % gradient_accumulation_steps != 0
         
-        base_loss, pred_ids, acc = base_model(base_tokens, texts, lengths)
-        
-        base_loss.backward()
-        torch.nn.utils.clip_grad_norm_(base_model.parameters_wo_clip(), 1.0)
-        base_optimizer.step()
-        
-        total_loss += base_loss.item()
-        total_acc += acc
-        num_batches += 1
+        # Train base transformer (skip if residual-only mode)
+        base_loss_val = 0.0
+        acc = 0.0
+        if not train_residual_only:
+            # Use AMP if enabled
+            with autocast(enabled=use_amp):
+                base_loss, pred_ids, acc = base_model(base_tokens, texts, lengths)
+                # Scale loss for gradient accumulation
+                base_loss = base_loss / gradient_accumulation_steps
+            
+            if use_amp and scaler is not None:
+                scaler.scale(base_loss).backward()
+                if not is_accumulation_step:
+                    scaler.unscale_(base_optimizer)
+                    torch.nn.utils.clip_grad_norm_(base_model.parameters_wo_clip(), 1.0)
+                    scaler.step(base_optimizer)
+                    scaler.update()
+                    base_optimizer.zero_grad()
+            else:
+                base_loss.backward()
+                if not is_accumulation_step:
+                    torch.nn.utils.clip_grad_norm_(base_model.parameters_wo_clip(), 1.0)
+                    base_optimizer.step()
+                    base_optimizer.zero_grad()
+            
+            base_loss_val = base_loss.item() * gradient_accumulation_steps
+            accumulated_loss += base_loss_val
+            total_loss += base_loss_val
+            total_acc += acc
+            num_batches += 1
         
         # Train residual transformer (if enabled and model available)
         res_loss_val = 0.0
         res_acc_val = 0.0
         if train_residual and residual_model is not None and vq_model is not None:
-            # Randomly decide whether to train residual this batch
-            # if random.random() < residual_prob:
-            residual_optimizer.zero_grad()
-            
             # Randomly select a residual layer to train (1 to num_quantizers-1)
             num_quantizers = len(all_layer_tokens)
             layer_idx = random.randint(1, num_quantizers - 1)
@@ -324,45 +358,65 @@ def train_epoch(
             # Target layer
             target_tokens = all_layer_tokens[layer_idx]
             
-            # Forward pass
-            res_loss, res_pred_ids, res_acc = residual_model(
-                prev_layer_tokens=prev_layer_tokens,
-                target_tokens=target_tokens,
-                layer_idx=layer_idx,
-                texts=texts,
-                m_lens=lengths,
-                vq_model=vq_model
-            )
+            # Forward pass with AMP
+            with autocast(enabled=use_amp):
+                res_loss, res_pred_ids, res_acc = residual_model(
+                    prev_layer_tokens=prev_layer_tokens,
+                    target_tokens=target_tokens,
+                    layer_idx=layer_idx,
+                    texts=texts,
+                    m_lens=lengths,
+                    vq_model=vq_model
+                )
+                # Scale loss for gradient accumulation
+                res_loss = res_loss / gradient_accumulation_steps
             
-            res_loss.backward()
-            torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
-            residual_optimizer.step()
+            if use_amp and scaler is not None:
+                scaler.scale(res_loss).backward()
+                if not is_accumulation_step:
+                    scaler.unscale_(residual_optimizer)
+                    torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
+                    scaler.step(residual_optimizer)
+                    scaler.update()
+                    residual_optimizer.zero_grad()
+            else:
+                res_loss.backward()
+                if not is_accumulation_step:
+                    torch.nn.utils.clip_grad_norm_(residual_model.parameters_wo_clip(), 1.0)
+                    residual_optimizer.step()
+                    residual_optimizer.zero_grad()
             
-            total_res_loss += res_loss.item()
+            res_loss_val = res_loss.item() * gradient_accumulation_steps
+            accumulated_res_loss += res_loss_val
+            total_res_loss += res_loss_val
             total_res_acc += res_acc
             num_res_batches += 1
-            res_loss_val = res_loss.item()
             res_acc_val = res_acc
     
         # Update progress bar
-        postfix = {
-            'loss': f'{base_loss.item():.4f}',
-            'acc': f'{acc:.4f}'
-        }
+        postfix = {}
+        if not train_residual_only:
+            postfix['loss'] = f'{base_loss_val:.4f}'
+            postfix['acc'] = f'{acc:.4f}'
         if res_loss_val > 0:
             postfix['res_loss'] = f'{res_loss_val:.4f}'
             postfix['res_acc'] = f'{res_acc_val:.4f}'
+        if use_amp:
+            postfix['amp'] = 'on'
         pbar.set_postfix(postfix)
         
         # Log batch metrics to wandb
         if batch_idx % 10 == 0:
             log_dict = {
-                'batch_loss': base_loss.item(),
-                'batch_acc': acc,
-                'learning_rate': base_optimizer.param_groups[0]['lr'],
                 'epoch': epoch,
                 'batch': batch_idx
             }
+            if not train_residual_only:
+                log_dict.update({
+                    'batch_loss': base_loss_val,
+                    'batch_acc': acc,
+                    'learning_rate': base_optimizer.param_groups[0]['lr'],
+                })
             if res_loss_val > 0:
                 log_dict.update({
                     'batch_res_loss': res_loss_val,
@@ -843,8 +897,8 @@ def main():
     # Training parameters
     parser.add_argument("--batch_size", type=int, default=64,
                         help="Training batch size")
-    parser.add_argument("--epochs", type=int, default=100,
-                        help="Number of training epochs")
+    parser.add_argument("--epochs", type=int, default=500,
+                        help="Number of training epochs (MoMask uses 500)")
     parser.add_argument("--lr", type=float, default=2e-4,
                         help="Learning rate")
     parser.add_argument("--weight_decay", type=float, default=0.01,
@@ -915,7 +969,38 @@ def main():
     parser.add_argument("--residual_start_epoch", type=int, default=50,
                         help="Epoch to start training residual transformer")
     
+    # Separate residual training mode (train residual after mask is fully trained)
+    parser.add_argument("--train_residual_only", action="store_true",
+                        help="Only train residual transformer (requires --mask_checkpoint)")
+    parser.add_argument("--mask_checkpoint", type=str, default=None,
+                        help="Path to trained mask transformer checkpoint for residual-only training")
+    parser.add_argument("--residual_epochs", type=int, default=500,
+                        help="Number of epochs for residual-only training (MoMask uses 500)")
+    
+    # Speed optimizations
+    parser.add_argument("--use_amp", action="store_true",
+                        help="Use automatic mixed precision (FP16) for faster training")
+    parser.add_argument("--use_compile", action="store_true",
+                        help="Use torch.compile() for faster training (PyTorch 2.0+)")
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=1,
+                        help="Accumulate gradients over N steps (effective batch = batch_size * N)")
+    parser.add_argument("--prefetch_factor", type=int, default=2,
+                        help="Number of batches to prefetch per worker")
+    
     args = parser.parse_args()
+    
+    # Validate residual-only mode
+    if args.train_residual_only:
+        if args.mask_checkpoint is None:
+            raise ValueError("--train_residual_only requires --mask_checkpoint to be set")
+        args.train_residual = True  # Enable residual training
+        print("\n" + "="*60)
+        print("RESIDUAL-ONLY TRAINING MODE")
+        print(f"Loading mask transformer from: {args.mask_checkpoint}")
+        print(f"Training residual for {args.residual_epochs} epochs")
+        print("="*60)
+        # Override epochs with residual_epochs
+        args.epochs = args.residual_epochs
     
     # Set seed
     set_seed(args.seed)
@@ -923,6 +1008,29 @@ def main():
     # Device
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Using device: {device}")
+    
+    # Initialize AMP scaler if enabled
+    scaler = None
+    if args.use_amp:
+        if device == "cuda":
+            scaler = GradScaler()
+            print("Mixed precision (AMP) enabled - training will be faster!")
+        else:
+            print("Warning: AMP requires CUDA, disabling...")
+            args.use_amp = False
+    
+    # Print speed optimization settings
+    if args.use_amp or args.use_compile or args.gradient_accumulation_steps > 1:
+        print("\n" + "="*50)
+        print("SPEED OPTIMIZATIONS:")
+        if args.use_amp:
+            print("  - Mixed Precision (FP16): ENABLED")
+        if args.use_compile:
+            print("  - torch.compile(): ENABLED")
+        if args.gradient_accumulation_steps > 1:
+            print(f"  - Gradient Accumulation: {args.gradient_accumulation_steps} steps")
+            print(f"    (Effective batch size: {args.batch_size * args.gradient_accumulation_steps})")
+        print("="*50)
     
     # Create output directory
     output_dir = Path(args.output_dir)
@@ -1121,7 +1229,9 @@ def main():
         num_workers=args.num_workers,
         collate_fn=train_collate_fn,
         pin_memory=True,
-        drop_last=True
+        drop_last=True,
+        prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
+        persistent_workers=args.num_workers > 0  # Keep workers alive between epochs
     )
     
     val_loader = DataLoader(
@@ -1130,7 +1240,9 @@ def main():
         shuffle=False,
         num_workers=args.num_workers,
         collate_fn=val_collate_fn,
-        pin_memory=True
+        pin_memory=True,
+        prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
+        persistent_workers=args.num_workers > 0
     )
     
     # ==================================================
@@ -1154,6 +1266,25 @@ def main():
         device=device,
         max_seq_len=args.max_token_len + 77  # Motion + CLIP text tokens
     ).to(device)
+    
+    # Load from checkpoint if in residual-only mode
+    if args.train_residual_only and args.mask_checkpoint:
+        print(f"Loading mask transformer weights from: {args.mask_checkpoint}")
+        mask_ckpt = torch.load(args.mask_checkpoint, map_location=device)
+        model.load_state_dict(mask_ckpt['model_state_dict'])
+        print("Mask transformer loaded successfully!")
+        # Freeze mask transformer
+        for param in model.parameters():
+            param.requires_grad = False
+        print("Mask transformer FROZEN (not training)")
+    
+    # Apply torch.compile if enabled (PyTorch 2.0+)
+    if args.use_compile and not args.train_residual_only:
+        try:
+            model = torch.compile(model, mode="reduce-overhead")
+            print("torch.compile() applied to MaskTransformer!")
+        except Exception as e:
+            print(f"Warning: torch.compile() failed: {e}")
     
     # Count parameters
     total_params = sum(p.numel() for p in model.parameters())
@@ -1194,6 +1325,14 @@ def main():
             share_weight=args.res_share_weight
         ).to(device)
         
+        # Apply torch.compile if enabled (PyTorch 2.0+)
+        if args.use_compile:
+            try:
+                residual_model = torch.compile(residual_model, mode="reduce-overhead")
+                print("torch.compile() applied to ResidualTransformer!")
+            except Exception as e:
+                print(f"Warning: torch.compile() failed for ResidualTransformer: {e}")
+        
         # Count parameters
         res_total_params = sum(p.numel() for p in residual_model.parameters())
         res_trainable_params = sum(p.numel() for p in residual_model.parameters_wo_clip())
@@ -1203,25 +1342,32 @@ def main():
     # ==================================================
     # 6. Setup optimizer and scheduler
     # ==================================================
-    optimizer = torch.optim.AdamW(
-        model.parameters_wo_clip(),
-        lr=args.lr,
-        weight_decay=args.weight_decay
-    )
+    optimizer = None
+    scheduler = None
     
-    # Warmup + cosine decay
-    # Note: LambdaLR computes LR as base_lr * lr_lambda(last_epoch+1) after each step()
-    # With last_epoch=-1 (default), initial LR = base_lr * lr_lambda(0)
-    # We ensure warmup starts from a small positive value to avoid LR=0 at epoch 0
-    def lr_lambda(epoch):
-        if epoch < args.warmup_epochs:
-            # Linear warmup from 1% to 100% of base_lr
-            return max((epoch + 1) / (args.warmup_epochs + 1), 0.01)
-        else:
-            progress = (epoch - args.warmup_epochs) / max(args.epochs - args.warmup_epochs, 1)
-            return 0.5 * (1 + np.cos(np.pi * progress))
-    
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    # Only create base optimizer if not in residual-only mode
+    if not args.train_residual_only:
+        optimizer = torch.optim.AdamW(
+            model.parameters_wo_clip(),
+            lr=args.lr,
+            weight_decay=args.weight_decay
+        )
+        
+        # Warmup + cosine decay
+        # Note: LambdaLR computes LR as base_lr * lr_lambda(last_epoch+1) after each step()
+        # With last_epoch=-1 (default), initial LR = base_lr * lr_lambda(0)
+        # We ensure warmup starts from a small positive value to avoid LR=0 at epoch 0
+        def lr_lambda(epoch):
+            if epoch < args.warmup_epochs:
+                # Linear warmup from 1% to 100% of base_lr
+                return max((epoch + 1) / (args.warmup_epochs + 1), 0.01)
+            else:
+                progress = (epoch - args.warmup_epochs) / max(args.epochs - args.warmup_epochs, 1)
+                return 0.5 * (1 + np.cos(np.pi * progress))
+        
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    else:
+        print("Skipping base transformer optimizer (residual-only mode)")
     
     # Residual transformer optimizer and scheduler
     if residual_model is not None:
@@ -1282,7 +1428,10 @@ def main():
     # 7. Training loop
     # ==================================================
     print("\n" + "="*50)
-    print("Starting training...")
+    if args.train_residual_only:
+        print("Starting RESIDUAL-ONLY training...")
+    else:
+        print("Starting training...")
     print("="*50)
     
     best_val_loss = float('inf')
@@ -1290,9 +1439,13 @@ def main():
     
     for epoch in range(1, args.epochs + 1):
         # Determine if we should train residual this epoch
-        train_residual = args.train_residual and epoch >= args.residual_start_epoch
-        if args.train_residual and epoch == args.residual_start_epoch:
-            print(f"\n*** Starting Residual Transformer training at epoch {epoch} ***")
+        if args.train_residual_only:
+            # In residual-only mode, always train residual from epoch 1
+            train_residual = True
+        else:
+            train_residual = args.train_residual and epoch >= args.residual_start_epoch
+            if args.train_residual and epoch == args.residual_start_epoch:
+                print(f"\n*** Starting Residual Transformer training at epoch {epoch} ***")
 
         # Train
         train_metrics = train_epoch(
@@ -1308,7 +1461,11 @@ def main():
             residual_scheduler=residual_scheduler,
             vq_model=vq_model_for_training,
             train_residual=train_residual,
-            residual_prob=args.res_prob
+            residual_prob=args.res_prob,
+            use_amp=args.use_amp,
+            scaler=scaler,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            train_residual_only=args.train_residual_only
         )
         
         # Validate
@@ -1322,10 +1479,12 @@ def main():
         )
         
         print(f"\nEpoch {epoch}/{args.epochs}")
-        print(f"  Train - Loss: {train_metrics['loss']:.4f}, Acc: {train_metrics['accuracy']:.4f}")
+        if not args.train_residual_only:
+            print(f"  Train - Loss: {train_metrics['loss']:.4f}, Acc: {train_metrics['accuracy']:.4f}")
         if 'residual_loss' in train_metrics:
             print(f"  Train (Res) - Loss: {train_metrics['residual_loss']:.4f}, Acc: {train_metrics['residual_accuracy']:.4f}")
-        print(f"  Val   - Loss: {val_metrics['loss']:.4f}, Acc: {val_metrics['accuracy']:.4f}")
+        if not args.train_residual_only:
+            print(f"  Val   - Loss: {val_metrics['loss']:.4f}, Acc: {val_metrics['accuracy']:.4f}")
         
         # ==================================================
         # Comprehensive Evaluation (if enabled)
@@ -1357,14 +1516,16 @@ def main():
                     checkpoint_data = {
                         'epoch': epoch,
                         'model_state_dict': model.state_dict(),
-                        'optimizer_state_dict': optimizer.state_dict(),
                         'metrics': {'train': train_metrics, 'val': val_metrics, 'eval': eval_metrics}
                     }
+                    if optimizer is not None:
+                        checkpoint_data['optimizer_state_dict'] = optimizer.state_dict()
                     if residual_model is not None:
                         checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
                         checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
                     
-                    torch.save(checkpoint_data, str(output_dir / "best_fid_model.pth"))
+                    save_name = "best_fid_residual.pth" if args.train_residual_only else "best_fid_model.pth"
+                    torch.save(checkpoint_data, str(output_dir / save_name))
                     print(f"  New best FID model saved! (FID: {best_fid:.4f})")
         
         # Save checkpoint
@@ -1372,44 +1533,63 @@ def main():
             checkpoint_data = {
                 'epoch': epoch,
                 'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
                 'metrics': {'train': train_metrics, 'val': val_metrics}
             }
+            if optimizer is not None:
+                checkpoint_data['optimizer_state_dict'] = optimizer.state_dict()
             if residual_model is not None:
                 checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
                 checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
             
-            torch.save(checkpoint_data, str(output_dir / f"checkpoint_epoch_{epoch}.pth"))
-            print(f"  Saved checkpoint to checkpoint_epoch_{epoch}.pth")
+            prefix = "residual_" if args.train_residual_only else ""
+            torch.save(checkpoint_data, str(output_dir / f"{prefix}checkpoint_epoch_{epoch}.pth"))
+            print(f"  Saved checkpoint to {prefix}checkpoint_epoch_{epoch}.pth")
         
-        # Save best model
-        if val_metrics['loss'] < best_val_loss:
-            best_val_loss = val_metrics['loss']
-            checkpoint_data = {
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'metrics': {'train': train_metrics, 'val': val_metrics}
-            }
-            if residual_model is not None:
-                checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
-                checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
-            
-            torch.save(checkpoint_data, str(output_dir / "best_model.pth"))
-            print(f"  New best model saved! (val_loss: {best_val_loss:.4f})")
+        # Save best model (based on residual loss in residual-only mode)
+        if args.train_residual_only:
+            # In residual-only mode, track best residual loss
+            res_loss = train_metrics.get('residual_loss', float('inf'))
+            if res_loss < best_val_loss:
+                best_val_loss = res_loss
+                checkpoint_data = {
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'residual_model_state_dict': residual_model.state_dict(),
+                    'residual_optimizer_state_dict': residual_optimizer.state_dict(),
+                    'metrics': {'train': train_metrics}
+                }
+                torch.save(checkpoint_data, str(output_dir / "best_residual_model.pth"))
+                print(f"  New best residual model saved! (res_loss: {best_val_loss:.4f})")
+        else:
+            if val_metrics['loss'] < best_val_loss:
+                best_val_loss = val_metrics['loss']
+                checkpoint_data = {
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'metrics': {'train': train_metrics, 'val': val_metrics}
+                }
+                if residual_model is not None:
+                    checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
+                    checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
+                
+                torch.save(checkpoint_data, str(output_dir / "best_model.pth"))
+                print(f"  New best model saved! (val_loss: {best_val_loss:.4f})")
     
     # Save final model
     checkpoint_data = {
         'epoch': args.epochs,
         'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
         'metrics': {'train': train_metrics, 'val': val_metrics}
     }
+    if optimizer is not None:
+        checkpoint_data['optimizer_state_dict'] = optimizer.state_dict()
     if residual_model is not None:
         checkpoint_data['residual_model_state_dict'] = residual_model.state_dict()
         checkpoint_data['residual_optimizer_state_dict'] = residual_optimizer.state_dict()
     
-    torch.save(checkpoint_data, str(output_dir / "final_model.pth"))
+    final_name = "final_residual_model.pth" if args.train_residual_only else "final_model.pth"
+    torch.save(checkpoint_data, str(output_dir / final_name))
     
     writer.close()
     wandb.finish()
