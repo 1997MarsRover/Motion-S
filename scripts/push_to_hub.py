@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path().resolve().parent))
 from google.cloud import storage
 from google.api_core import exceptions
 
-def upload_file(file_path, blob_path, bucket, skip_existing=True):
+def upload_file(file_path, blob_path, bucket, skip_existing=False):
     """
     Upload a single file to GCS bucket.
     
@@ -47,7 +47,7 @@ def upload_file(file_path, blob_path, bucket, skip_existing=True):
     except Exception as e:
         return (False, blob_path, f"error: {str(e)}")
 
-def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_existing=True):
+def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_existing=False):
     """
     Push a dataset directory to a GCP bucket in the same structure.
     
@@ -56,7 +56,7 @@ def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_exis
         bucket_name: Name of the GCP bucket
         project: Optional GCP project ID (if not set, uses default from credentials)
         max_workers: Number of parallel upload workers (default: 8)
-        skip_existing: If True, skip files that already exist in bucket (default: True)
+        skip_existing: If True, skip files that already exist in bucket (default: False - replaces existing)
     """
     try:
         # Initialize client with explicit project if provided
@@ -104,6 +104,8 @@ def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_exis
         print(f"Found {len(all_files)} files to upload to bucket '{bucket_name}'")
         if skip_existing:
             print("Will skip files that already exist in the bucket")
+        else:
+            print("Will replace files that already exist in the bucket")
         print(f"Using {max_workers} parallel workers")
         
         # Create upload function with bucket bound
@@ -198,9 +200,9 @@ if __name__ == "__main__":
         help="Number of parallel upload workers (default: 8)"
     )
     parser.add_argument(
-        "--no-skip-existing",
+        "--skip-existing",
         action="store_true",
-        help="Upload all files even if they already exist (default: skip existing)"
+        help="Skip files that already exist in bucket (default: replace existing)"
     )
     
     args = parser.parse_args()
@@ -210,5 +212,5 @@ if __name__ == "__main__":
         bucket_name=args.bucket_name,
         project=args.project,
         max_workers=args.max_workers,
-        skip_existing=not args.no_skip_existing
+        skip_existing=args.skip_existing
     )
