@@ -363,7 +363,7 @@ class EvaluationWrapper:
                 freeze=True
             )
     
-    def load_alignment_model(self, path: str):
+    def load_alignment_model(self, path: str, rvq_vae=None):
         """
         Load a trained text-motion alignment model.
         
@@ -372,32 +372,73 @@ class EvaluationWrapper:
         
         Args:
             path: Path to trained alignment model checkpoint
+            rvq_vae: Optional pre-loaded RVQ-VAE model. If None, will load from config.
         """
         from transformer.train_text_motion_align import TextMotionAlignmentModel
+        from quantization.encoder_rvq_vae import load_rvq_vae
         
         checkpoint = torch.load(path, map_location=self.device)
         config = checkpoint['config']
         
-        self.alignment_model = TextMotionAlignmentModel(
-            motion_dim=config['motion_dim'],
-            hidden_dim=config['hidden_dim'],
-            shared_dim=config['shared_dim'],
-            temperature=config.get('temperature', 0.07),
-            device=self.device
-        )
+        # Check if this is the new RVQ-VAE-based model or old model
+        if 'vq_path' in config or 'rvq_latent_dim' in config:
+            # New model: requires RVQ-VAE
+            if rvq_vae is None:
+                # Load RVQ-VAE from config path
+                vq_path = config.get('vq_path', 'models/rvq_vae_best.pth')
+                print(f"Loading RVQ-VAE for alignment model from {vq_path}...")
+                rvq_vae, _ = load_rvq_vae(vq_path, self.device)
+            
+            self.alignment_model = TextMotionAlignmentModel(
+                rvq_vae=rvq_vae,
+                hidden_dim=config.get('hidden_dim', 512),
+                shared_dim=config.get('shared_dim', 256),
+                temperature=config.get('temperature', 0.1),
+                neg_filter_threshold=config.get('neg_filter_threshold', 0.8),
+                freeze_rvq=True,
+                device=self.device
+            )
+            
+            motion_dim = config.get('motion_dim', rvq_vae.input_dim)
+        else:
+            # Legacy model: old interface with motion_dim
+            # The old model architecture is no longer supported - user needs to retrain
+            print("\n" + "="*60)
+            print("⚠️  WARNING: Old alignment model format detected!")
+            print("="*60)
+            print("The alignment model was trained with an older version that")
+            print("created a separate motion encoder from scratch.")
+            print("")
+            print("The new version uses the pre-trained RVQ-VAE encoder, which")
+            print("provides much better text-motion alignment.")
+            print("")
+            print("Please retrain the alignment model:")
+            print("  python transformer/train_text_motion_align.py \\")
+            print("      --motion_dir data/motion-s_feats \\")
+            print("      --metadata_dir dataset \\")
+            print("      --vq_path models/rvq_vae_best.pth \\")
+            print("      --text_source both \\")
+            print("      --epochs 100")
+            print("="*60 + "\n")
+            
+            # Don't crash - just skip loading and fall back to random projections
+            self.alignment_model_loaded = False
+            return
         
         self.alignment_model.load_state_dict(checkpoint['model_state_dict'])
         self.alignment_model.eval()
         self.alignment_model_loaded = True
         
         # Update shared_dim to match loaded model
-        self.shared_dim = config['shared_dim']
+        self.shared_dim = config.get('shared_dim', 256)
         
         print(f"✓ Loaded alignment model from {path}")
-        print(f"  - Motion dim: {config['motion_dim']}")
-        print(f"  - Shared dim: {config['shared_dim']}")
+        print(f"  - Motion dim: {motion_dim}")
+        print(f"  - Shared dim: {self.shared_dim}")
         if 'val_acc' in checkpoint:
             print(f"  - Validation accuracy: {checkpoint['val_acc']:.2%}")
+        if 'text_source' in config:
+            print(f"  - Text source: {config['text_source']}")
     
     @torch.no_grad()
     def get_co_embeddings(

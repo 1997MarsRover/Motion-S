@@ -327,7 +327,8 @@ class MaskTransformer(nn.Module):
         self,
         motion_ids: torch.Tensor,
         texts: List[str],
-        m_lens: torch.Tensor
+        m_lens: torch.Tensor,
+        full_mask_prob: float = 0.15
     ) -> Tuple[torch.Tensor, torch.Tensor, float]:
         """
         Training forward pass with random masking.
@@ -336,6 +337,7 @@ class MaskTransformer(nn.Module):
             motion_ids: (B, seq_len) ground truth motion token IDs
             texts: List of text strings
             m_lens: (B,) sequence lengths
+            full_mask_prob: Probability of masking ALL tokens (forces text dependence)
             
         Returns:
             loss: Cross-entropy loss
@@ -365,6 +367,19 @@ class MaskTransformer(nn.Module):
         rand_time = uniform((B,), device=device)
         rand_mask_probs = self.noise_schedule(rand_time)  # (B,)
         num_tokens_to_mask = (seq_len * rand_mask_probs).round().clamp(min=1)
+        
+        # CRITICAL FIX: With some probability, mask ALL tokens
+        # This forces the model to rely on text conditioning rather than motion context
+        full_mask_samples = torch.bernoulli(
+            torch.full((B,), full_mask_prob, device=device)
+        ).bool()
+        
+        # For full-mask samples, set num_tokens_to_mask to sequence length
+        num_tokens_to_mask = torch.where(
+            full_mask_samples,
+            m_lens.float(),  # Mask all valid tokens
+            num_tokens_to_mask
+        )
         
         # Create random mask
         batch_randperm = torch.rand((B, seq_len), device=device).argsort(dim=-1)
