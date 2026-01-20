@@ -24,9 +24,12 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend for speed
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, FFMpegWriter, PillowWriter
 from mpl_toolkits.mplot3d import Axes3D
+from mpl_toolkits.mplot3d.art3d import Line3DCollection
 import torch
 
 
@@ -130,16 +133,6 @@ def recover_root_rot_pos_motion_process(data):
     return r_rot_quat, r_pos
 
 
-
-
-def infer_num_joints_from_feature_dim(feature_dim):
-    """
-    Infer number of joints from feature dimension.
-    
-    Format: D = 4 + joint_num*6 + joint_num*3 + joint_num*3 + 4
-           D = 8 + joint_num*12
-    """
-    return (feature_dim - 8) // 12
 
 
 def reconstruct_positions_from_motion_process_features(d_pose, bvh_path, num_joints=None):
@@ -288,11 +281,33 @@ def get_bone_connections(joint_hierarchy):
 
 
 # ============================================================================
+# Joint Groups for Focused Views
+# ============================================================================
+
+# Joint indices for different body parts (based on SMPL-H skeleton)
+JOINT_GROUPS = {
+    'left_hand': list(range(20, 36)),   # left_wrist through left_thumb3
+    'right_hand': list(range(39, 55)),  # right_wrist through right_thumb3
+    'both_hands': list(range(20, 36)) + list(range(39, 55)),
+    'left_arm': list(range(17, 36)),    # left_collar through left fingers
+    'right_arm': list(range(36, 55)),   # right_collar through right fingers
+    'both_arms': list(range(17, 36)) + list(range(36, 55)),
+    'upper_body': list(range(9, 55)),   # spine1 through all arms/hands
+    'fingers': list(range(21, 36)) + list(range(40, 55)),  # Just finger joints (no wrists)
+}
+
+# Finger joint indices for smaller point rendering
+FINGER_JOINTS = set(range(21, 36)) | set(range(40, 55))  # All finger joints (excluding wrists)
+HAND_JOINTS = set(range(20, 36)) | set(range(39, 55))    # Hands including wrists
+
+
+# ============================================================================
 # Visualization Functions
 # ============================================================================
 
 def create_animation(positions, joint_hierarchy, joint_names, output_path, 
-                    fps=30, title="Motion Visualization", tracking=True):
+                    fps=30, title="Motion Visualization", tracking=True,
+                    focus_joints=None, fixed_view=None, hand_point_size=8):
     """
     Create animated video of skeleton motion.
     
@@ -304,19 +319,52 @@ def create_animation(positions, joint_hierarchy, joint_names, output_path,
         fps: Frames per second
         title: Video title
         tracking: If True, camera follows root joint
+        focus_joints: List of joint indices to focus camera on, or string key from JOINT_GROUPS
+                     (e.g., 'both_hands', 'left_arm', 'fingers')
+        fixed_view: Tuple of (elev, azim) for fixed camera angle, or preset string:
+                    'front', 'side', 'top', 'front_down'. If None, uses default rotating view.
+        hand_point_size: Point size for hand/finger joints (smaller = easier to see fingers)
     """
     num_frames = positions.shape[0]
+    num_joints = positions.shape[1]
     bones = get_bone_connections(joint_hierarchy)
     
     print(f"Creating animation: {num_frames} frames at {fps} fps")
     
-    # Calculate zoom based on skeleton size
-    root_pos = positions[0, 0]
-    dists = np.linalg.norm(positions[0] - root_pos, axis=1)
-    radius = np.max(dists) * 1.5
+    # Resolve focus_joints from string key if needed
+    if isinstance(focus_joints, str):
+        focus_joints = JOINT_GROUPS.get(focus_joints, None)
+    
+    # Calculate view bounds based on focus joints or full skeleton
+    if focus_joints is not None:
+        # Focus on specific joints - calculate bounds from those joints across all frames
+        focus_positions = positions[:, focus_joints, :]
+        min_vals = np.min(focus_positions, axis=(0, 1))
+        max_vals = np.max(focus_positions, axis=(0, 1))
+        center = (min_vals + max_vals) / 2
+        extent = max_vals - min_vals
+        radius = np.max(extent) * 0.7  # Tighter zoom for focused view
+        print(f"Focusing on {len(focus_joints)} joints")
+    else:
+        # Full skeleton view
+        root_pos = positions[0, 0]
+        dists = np.linalg.norm(positions[0] - root_pos, axis=1)
+        radius = np.max(dists) * 1.5
+        center = root_pos
+    
+    # Resolve fixed_view preset
+    view_presets = {
+        'front': (0, 0),       # Looking at front of character
+        'side': (0, 90),       # Side view
+        'top': (90, 0),        # Top-down view
+        'front_down': (15, 0), # Slightly elevated front view
+        'three_quarter': (20, 45),  # 3/4 view
+    }
+    if isinstance(fixed_view, str):
+        fixed_view = view_presets.get(fixed_view, (15, 45))
     
     # Setup figure
-    fig = plt.figure(figsize=(10, 8))
+    fig = plt.figure(figsize=(10, 10), dpi=100)
     fig.patch.set_facecolor('white')
     ax = fig.add_subplot(111, projection='3d')
     ax.set_facecolor('white')
@@ -324,12 +372,32 @@ def create_animation(positions, joint_hierarchy, joint_names, output_path,
     ax.set_yticklabels([])
     ax.set_zticklabels([])
     
-    # Initialize plot elements
-    joint_scatter = ax.scatter([], [], [], c='#c0392b', s=15, depthshade=True)
-    bone_lines = [
-        ax.plot([], [], [], c='#2980b9', lw=2, alpha=1.0)[0]
-        for _ in bones
-    ]
+    # Create point sizes array - smaller for hand/finger joints
+    point_sizes = np.full(num_joints, 15.0)  # Default size
+    for j in range(num_joints):
+        if j in FINGER_JOINTS:
+            point_sizes[j] = hand_point_size  # Smaller for fingers
+        elif j in HAND_JOINTS:
+            point_sizes[j] = hand_point_size + 2  # Slightly larger for wrists
+    
+    # Create colors array - different colors for hands
+    joint_colors = np.full(num_joints, '#c0392b')  # Default red
+    for j in range(num_joints):
+        if j in range(20, 36):  # Left hand
+            joint_colors[j] = '#3498db'  # Blue for left
+        elif j in range(39, 55):  # Right hand
+            joint_colors[j] = '#27ae60'  # Green for right
+    
+    # Initialize plot elements - we'll use multiple scatter plots for different sizes
+    # For simplicity, use single scatter but update sizes per frame
+    pos0 = positions[0]
+    joint_scatter = ax.scatter(pos0[:, 0], pos0[:, 2], pos0[:, 1], 
+                               c=joint_colors, s=point_sizes, depthshade=False)
+    
+    # Use Line3DCollection for bone rendering
+    bone_collection = Line3DCollection([], colors='#2980b9', linewidths=1.5)
+    ax.add_collection3d(bone_collection, autolim=False)
+    
     frame_text = ax.text2D(0.05, 0.95, '', transform=ax.transAxes, 
                            color='#333333', fontsize=12, family='monospace')
 
@@ -338,34 +406,58 @@ def create_animation(positions, joint_hierarchy, joint_names, output_path,
         ax.set_ylabel('Z')
         ax.set_zlabel('Y')
         ax.grid(False)
-        ax.view_init(elev=15, azim=45)
-        return [joint_scatter] + bone_lines + [frame_text]
+        
+        # Set camera view
+        if fixed_view is not None:
+            ax.view_init(elev=fixed_view[0], azim=fixed_view[1])
+        else:
+            ax.view_init(elev=15, azim=45)
+        
+        # Set axis limits based on focus
+        if focus_joints is not None:
+            # Fixed bounds for focused view
+            ax.set_xlim(center[0] - radius, center[0] + radius)
+            ax.set_ylim(center[2] - radius, center[2] + radius)
+            ax.set_zlim(center[1] - radius, center[1] + radius)
+        elif not tracking:
+            center_x, center_z, center_y = 0, 0, 0
+            ax.set_xlim(center_x - radius, center_x + radius)
+            ax.set_ylim(center_z - radius, center_z + radius)
+            ax.set_zlim(center_y - radius, center_y + radius)
+            
+        return joint_scatter, bone_collection, frame_text
 
+    # Pre-calculate bone indices for vectorized updates
+    bone_indices = np.array(bones)
+    
     def update(frame):
         pos = positions[frame]
         
         # Update joints (X, Z, Y -> X, Y, Z for matplotlib)
         joint_scatter._offsets3d = (pos[:, 0], pos[:, 2], pos[:, 1])
         
-        # Update bones
-        for i, (parent_idx, child_idx) in enumerate(bones):
-            p, c = pos[parent_idx], pos[child_idx]
-            bone_lines[i].set_data([p[0], c[0]], [p[2], c[2]])
-            bone_lines[i].set_3d_properties([p[1], c[1]])
+        # Vectorized update of bone segments
+        p_idx, c_idx = bone_indices[:, 0], bone_indices[:, 1]
+        segments = np.stack([pos[p_idx][:, [0, 2, 1]], pos[c_idx][:, [0, 2, 1]]], axis=1)
+        bone_collection.set_segments(segments)
         
-        # Update camera
-        if tracking:
+        # Update camera for tracking (only if not using focus_joints)
+        if tracking and focus_joints is None:
             target = pos[0]
             center_x, center_z, center_y = target[0], target[2], target[1]
-        else:
-            center_x, center_z, center_y = 0, 0, 0
-        
-        ax.set_xlim(center_x - radius, center_x + radius)
-        ax.set_ylim(center_z - radius, center_z + radius)
-        ax.set_zlim(center_y - radius, center_y + radius)
+            ax.set_xlim(center_x - radius, center_x + radius)
+            ax.set_ylim(center_z - radius, center_z + radius)
+            ax.set_zlim(center_y - radius, center_y + radius)
+        elif focus_joints is not None:
+            # Update bounds to follow focused joints
+            focus_pos = pos[focus_joints]
+            fc = np.mean(focus_pos, axis=0)
+            ax.set_xlim(fc[0] - radius, fc[0] + radius)
+            ax.set_ylim(fc[2] - radius, fc[2] + radius)
+            ax.set_zlim(fc[1] - radius, fc[1] + radius)
         
         frame_text.set_text(f'Frame: {frame}/{num_frames-1}')
-        return [joint_scatter] + bone_lines + [frame_text]
+        return joint_scatter, bone_collection, frame_text
 
     anim = FuncAnimation(fig, update, init_func=init, 
                         frames=num_frames, interval=1000/fps, blit=False)
@@ -380,15 +472,18 @@ def create_animation(positions, joint_hierarchy, joint_names, output_path,
         anim.save(str(output_path), writer=writer)
     else:
         try:
-            writer = FFMpegWriter(fps=fps, metadata={'title': title}, bitrate=3000)
-            anim.save(str(output_path), writer=writer)
+            # Lower bitrate and preset=ultrafast for much faster encoding
+            # yuv420p ensures compatibility with most video players
+            writer = FFMpegWriter(fps=fps, metadata={'title': title}, bitrate=1500,
+                                 extra_args=['-vcodec', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'])
+            anim.save(str(output_path), writer=writer, dpi=80)
         except Exception as e:
             print(f"FFMpeg failed ({e}). Saving as GIF instead.")
             output_path = output_path.with_suffix('.gif')
             writer = PillowWriter(fps=fps)
             anim.save(str(output_path), writer=writer)
     
-    plt.close()
+    plt.close(fig)
     print(f"Saved: {output_path}")
     return output_path
 
@@ -447,7 +542,88 @@ def create_frame_grid(positions, joint_hierarchy, output_path,
 
 
 # ============================================================================
-# Main
+# Main API
+# ============================================================================
+
+def visualize_npy_to_mp4(npy_path, output_path=None, bvh_path=None, norm_path=None,
+                          fps=30, downsample=1, tracking=True, title=None,
+                          focus_joints=None, fixed_view=None, hand_point_size=8):
+    """
+    Convert a motion .npy file to an animated .mp4 video.
+    
+    Args:
+        npy_path: Path to input .npy motion file (668D features)
+        output_path: Path to output video (default: same name as input with .mp4)
+        bvh_path: Path to reference BVH file (auto-detected if None)
+        norm_path: Path to normalization.npz for denormalization (optional)
+        fps: Frames per second (default: 30)
+        downsample: Downsample factor for faster rendering (default: 1)
+        tracking: If True, camera follows root joint (default: True)
+        title: Title for visualization (default: filename stem)
+        focus_joints: Focus camera on specific joints. Can be:
+                     - List of joint indices
+                     - String key: 'both_hands', 'left_hand', 'right_hand', 
+                       'both_arms', 'left_arm', 'right_arm', 'fingers', 'upper_body'
+        fixed_view: Fixed camera angle. Can be:
+                   - Tuple of (elevation, azimuth) in degrees
+                   - String preset: 'front', 'side', 'top', 'front_down', 'three_quarter'
+        hand_point_size: Point size for hand/finger joints (default: 8, smaller = clearer)
+    
+    Returns:
+        Path to the saved video file
+        
+    Example:
+        >>> output = visualize_npy_to_mp4("generated_motion.npy")
+        >>> output = visualize_npy_to_mp4("motion.npy", "output.mp4", fps=60)
+        >>> # Focus on hands with front view:
+        >>> output = visualize_npy_to_mp4("motion.npy", focus_joints='both_hands', 
+        ...                                fixed_view='front', hand_point_size=5)
+    """
+    if not PYMOTION_AVAILABLE:
+        raise ImportError("pymotion required. Install: pip install pymotion")
+    
+    # Setup paths
+    npy_path = Path(npy_path)
+    if output_path is None:
+        output_path = npy_path.with_suffix('.mp4')
+    else:
+        output_path = Path(output_path)
+    
+    if title is None:
+        title = f"Motion: {npy_path.stem}"
+    
+    # Find BVH
+    bvh_path = bvh_path or find_reference_bvh()
+    if not bvh_path:
+        raise FileNotFoundError("No BVH file found. Provide with bvh_path argument.")
+    print(f"Using BVH: {bvh_path}")
+    
+    # Load features
+    features = load_motion_features(str(npy_path), norm_path)
+    
+    # Reconstruct positions
+    print("Reconstructing skeleton positions...")
+    positions, joint_hierarchy, joint_names = \
+        reconstruct_positions_from_motion_process_features(features, bvh_path)
+    print(f"Reconstructed: {positions.shape[0]} frames, {positions.shape[1]} joints")
+    
+    # Downsample if requested
+    if downsample > 1:
+        positions = positions[::downsample]
+        print(f"Downsampled by {downsample}x to {positions.shape[0]} frames")
+    
+    # Create and save animation
+    result_path = create_animation(
+        positions, joint_hierarchy, joint_names, output_path,
+        fps=fps, title=title, tracking=tracking,
+        focus_joints=focus_joints, fixed_view=fixed_view, hand_point_size=hand_point_size
+    )
+    
+    return result_path
+
+
+# ============================================================================
+# CLI Main
 # ============================================================================
 
 def main():
@@ -475,46 +651,45 @@ def main():
     parser.add_argument("--static_camera", action="store_true",
                        help="Use fixed camera instead of tracking")
     
+    # New options for focused views
+    parser.add_argument("--focus", default=None,
+                       choices=['both_hands', 'left_hand', 'right_hand', 
+                               'both_arms', 'left_arm', 'right_arm', 
+                               'fingers', 'upper_body'],
+                       help="Focus camera on specific body part")
+    parser.add_argument("--view", default=None,
+                       choices=['front', 'side', 'top', 'front_down', 'three_quarter'],
+                       help="Fixed camera view angle (disables rotation)")
+    parser.add_argument("--hand_point_size", type=float, default=8,
+                       help="Point size for hand/finger joints (default: 8, smaller = clearer)")
+    
     args = parser.parse_args()
     
-    # Validate dependencies
-    if not PYMOTION_AVAILABLE:
-        print("Error: pymotion required. Install: pip install pymotion")
-        sys.exit(1)
-    
-    # Setup paths
-    input_path = Path(args.input)
-    output_path = Path(args.output) if args.output else input_path.with_suffix('.mp4')
-    title = args.title or f"Motion: {input_path.stem}"
-    
-    # Find BVH
-    bvh_path = args.bvh_path or find_reference_bvh()
-    if not bvh_path:
-        print("Error: No BVH file found. Provide with --bvh_path")
-        sys.exit(1)
-    print(f"Using BVH: {bvh_path}")
-    
-    # Load and reconstruct
     try:
-        features = load_motion_features(args.input, args.norm_path)
-        print("Reconstructing skeleton positions...")
-        positions, joint_hierarchy, joint_names = \
-            reconstruct_positions_from_motion_process_features(features, bvh_path)
+        output_path = visualize_npy_to_mp4(
+            npy_path=args.input,
+            output_path=args.output,
+            bvh_path=args.bvh_path,
+            norm_path=args.norm_path,
+            fps=args.fps,
+            downsample=args.downsample,
+            tracking=not args.static_camera,
+            title=args.title,
+            focus_joints=args.focus,
+            fixed_view=args.view,
+            hand_point_size=args.hand_point_size
+        )
         
-        print(f"Reconstructed: {positions.shape[0]} frames, {positions.shape[1]} joints")
-        
-        # Downsample if requested
-        if args.downsample > 1:
-            positions = positions[::args.downsample]
-            print(f"Downsampled by {args.downsample}x to {positions.shape[0]} frames")
-        
-        # Create animation
-        create_animation(positions, joint_hierarchy, joint_names, output_path,
-                        fps=args.fps, title=title, tracking=not args.static_camera)
-        
-        # Optional frame grid
+        # Optional frame grid (requires reloading positions)
         if args.grid:
+            bvh_path = args.bvh_path or find_reference_bvh()
+            features = load_motion_features(args.input, args.norm_path)
+            positions, joint_hierarchy, _ = \
+                reconstruct_positions_from_motion_process_features(features, bvh_path)
+            if args.downsample > 1:
+                positions = positions[::args.downsample]
             grid_path = output_path.with_name(f"{output_path.stem}_frames.png")
+            title = args.title or f"Motion: {Path(args.input).stem}"
             create_frame_grid(positions, joint_hierarchy, grid_path,
                             num_frames=args.grid_frames, title=title)
         
