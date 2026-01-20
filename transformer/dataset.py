@@ -47,7 +47,16 @@ class SignMotionDataset(Dataset):
     
     Loads motion features and corresponding text captions.
     Motion features are normalized using provided mean/std.
+    
+    Text source options:
+        - 'sentence': Natural English sentence only
+        - 'gloss': Sign language gloss only (better motion alignment)
+        - 'both': Concatenated "Sentence: {sentence} Signs: {gloss}" (recommended)
+        - 'random': Randomly sample sentence or gloss each time (data augmentation)
     """
+    
+    # Format template for combined text
+    COMBINED_FORMAT = "Sentence: {sentence} Signs: {gloss}"
     
     def __init__(
         self,
@@ -59,7 +68,7 @@ class SignMotionDataset(Dataset):
         max_motion_length: int = 320,
         min_motion_length: int = 24,
         unit_length: int = 4,
-        text_source: str = 'sentence',  # 'sentence' or 'gloss'
+        text_source: str = 'both',  # 'sentence', 'gloss', 'both', or 'random'
         cache_data: bool = True
     ):
         """
@@ -72,9 +81,11 @@ class SignMotionDataset(Dataset):
             max_motion_length: Maximum motion sequence length
             min_motion_length: Minimum motion sequence length
             unit_length: Pad sequences to be divisible by this
-            text_source: Which text to use - 'sentence' or 'gloss'
+            text_source: Which text to use - 'sentence', 'gloss', 'both', or 'random'
             cache_data: Whether to cache loaded data in memory
         """
+        if text_source not in ('sentence', 'gloss', 'both', 'random'):
+            raise ValueError(f"text_source must be 'sentence', 'gloss', 'both', or 'random', got '{text_source}'")
         self.motion_dir = Path(motion_dir)
         self.metadata_dir = Path(metadata_dir)
         self.mean = mean
@@ -137,6 +148,36 @@ class SignMotionDataset(Dataset):
             metadata = parse_metadata(str(metadata_path))
             self.text_cache[sid] = metadata
     
+    def _get_text(self, metadata: Dict[str, str]) -> str:
+        """
+        Get text based on text_source setting.
+        
+        Args:
+            metadata: Dictionary with 'sentence' and 'gloss' keys
+            
+        Returns:
+            Formatted text string based on text_source setting
+        """
+        if self.text_source == 'sentence':
+            return metadata['sentence']
+        elif self.text_source == 'gloss':
+            return metadata['gloss']
+        elif self.text_source == 'both':
+            # Concatenate with clear markers for the model
+            return self.COMBINED_FORMAT.format(
+                sentence=metadata['sentence'],
+                gloss=metadata['gloss']
+            )
+        elif self.text_source == 'random':
+            # Random augmentation: 50% sentence, 50% gloss
+            if random.random() < 0.5:
+                return metadata['sentence']
+            else:
+                return metadata['gloss']
+        else:
+            # Fallback (shouldn't happen due to __init__ validation)
+            return metadata['sentence']
+    
     def __len__(self) -> int:
         return len(self.sentence_ids)
     
@@ -161,7 +202,7 @@ class SignMotionDataset(Dataset):
             metadata = parse_metadata(str(metadata_path))
         
         # Get text based on source
-        text = metadata[self.text_source]
+        text = self._get_text(metadata)
         
         # Normalize motion
         motion = (motion - self.mean) / self.std
