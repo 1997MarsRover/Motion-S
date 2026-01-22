@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
 """
-Train Text-Motion Alignment Model.
+Train Text-Motion Alignment Model using Pre-trained RVQ-VAE.
 
-Trains a contrastive model that maps both text and motion to a shared
-embedding space. This is essential for computing meaningful R-Precision
-and Matching Score metrics.
+Hybrid approach combining:
+- CLIP text encoder (better for sign language glosses)
+- Pre-trained RVQ-VAE motion encoder (optionally fine-tunable)
+- Configurable contrastive loss (InfoNCE or Margin-based)
 
-The model learns:
-- Motion Encoder: motion sequences → shared embedding space
-- Text Projection: CLIP embeddings → shared embedding space
-
-Training uses InfoNCE contrastive loss to:
-- Pull matching (text, motion) pairs CLOSE
-- Push non-matching pairs FAR apart
+Key features:
+- Two loss types:
+  * InfoNCE (default, recommended): CLIP-style all-batch negatives, B×(B-1) pairs
+  * Margin: T2M-style shifted negatives, B pairs (use --loss_type margin)
+- L2 normalized cosine similarity (InfoNCE) or raw Euclidean (margin)
+- Learnable temperature for InfoNCE loss
+- Supports all text sources: 'sentence', 'gloss', 'both', 'random'
 
 Usage:
+    # InfoNCE (recommended - more discriminative evaluator)
     python transformer/train_text_motion_align.py \
         --motion_dir data/motion-s_feats \
         --metadata_dir dataset \
+        --vq_path models/rvq_vae_best.pth \
+        --loss_type infonce \
+        --temperature 0.07 \
+        --text_source both \
         --epochs 100 \
         --batch_size 64
+
+    # T2M-style margin loss (for comparison)
+    python transformer/train_text_motion_align.py \
+        --motion_dir data/motion-s_feats \
+        --metadata_dir dataset \
+        --vq_path models/rvq_vae_best.pth \
+        --loss_type margin \
+        --margin 3.0 \
+        --text_source both \
+        --epochs 100
 """
 
 import os
@@ -38,204 +54,350 @@ from torch.utils.data import DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from transformer.dataset import SignMotionDataset, collate_fn
 from transformer.text_encoder import CLIPTextEncoder
+from quantization.encoder_rvq_vae import RVQVAE, load_rvq_vae
 
 
-class MotionEncoder(nn.Module):
+class ContrastiveLoss(nn.Module):
     """
-    Motion sequence encoder using bidirectional GRU.
+    Margin-based contrastive loss (T2M style).
     
-    Takes motion sequences and produces fixed-size embeddings.
+    Based on: http://yann.lecun.com/exdb/publis/pdf/hadsell-chopra-lecun-06.pdf
+    
+    For positive pairs (label=0): minimize distance
+    For negative pairs (label=1): push apart if distance < margin
+    
+    Loss = (1-Y) * D^2 + Y * max(0, margin - D)^2
+    where D = euclidean_distance(emb1, emb2)
     """
+    def __init__(self, margin: float = 3.0):
+        super().__init__()
+        self.margin = margin
+
+    def forward(
+        self, 
+        emb1: torch.Tensor, 
+        emb2: torch.Tensor, 
+        labels: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Args:
+            emb1: (B, D) embeddings from modality 1
+            emb2: (B, D) embeddings from modality 2
+            labels: (B,) where 0 = positive pair, 1 = negative pair
+        
+        Returns:
+            loss: scalar contrastive loss
+        """
+        # Compute pairwise Euclidean distance
+        distance = F.pairwise_distance(emb1, emb2, keepdim=True)  # (B, 1)
+        
+        # Contrastive loss
+        # Positive pairs (label=0): minimize distance^2
+        # Negative pairs (label=1): max(0, margin - distance)^2
+        loss = torch.mean(
+            (1 - labels) * torch.pow(distance, 2) +
+            labels * torch.pow(torch.clamp(self.margin - distance, min=0.0), 2)
+        )
+        return loss
+
+
+class InfoNCELoss(nn.Module):
+    """
+    InfoNCE (Noise Contrastive Estimation) loss with All-Batch Negatives.
     
-    def __init__(
-        self,
-        input_dim: int,
-        hidden_dim: int = 512,
-        output_dim: int = 512,
-        num_layers: int = 2,
-        dropout: float = 0.1
-    ):
+    This is the CLIP-style contrastive loss that uses ALL other samples in the
+    batch as negatives, giving B × (B-1) negative pairs instead of just B.
+    
+    For a batch of B samples:
+    - Text-to-Motion: For each text, find the matching motion among B candidates
+    - Motion-to-Text: For each motion, find the matching text among B candidates
+    
+    Loss = 0.5 * (CE(text→motion) + CE(motion→text))
+    
+    Uses L2 normalization + cosine similarity for stability.
+    """
+    def __init__(self, temperature: float = 0.07, learnable_temp: bool = True):
+        """
+        Args:
+            temperature: Initial temperature for softmax scaling
+            learnable_temp: Whether to learn the temperature (like CLIP)
+        """
         super().__init__()
         
-        self.input_dim = input_dim
-        self.hidden_dim = hidden_dim
-        self.output_dim = output_dim
+        if learnable_temp:
+            # CLIP-style learnable temperature (log scale for stability)
+            self.log_temp = nn.Parameter(torch.log(torch.tensor(1.0 / temperature)))
+        else:
+            self.register_buffer('log_temp', torch.log(torch.tensor(1.0 / temperature)))
         
-        # Input projection
-        self.input_proj = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout)
-        )
-        
-        # Temporal encoder (bidirectional GRU)
-        self.gru = nn.GRU(
-            input_size=hidden_dim,
-            hidden_size=hidden_dim,
-            num_layers=num_layers,
-            batch_first=True,
-            bidirectional=True,
-            dropout=dropout if num_layers > 1 else 0
-        )
-        
-        # Output projection to shared embedding space
-        self.output_proj = nn.Sequential(
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, output_dim)
-        )
-        
-        self._init_weights()
+        self.learnable_temp = learnable_temp
     
-    def _init_weights(self):
-        for name, param in self.named_parameters():
-            if 'weight' in name and len(param.shape) >= 2:
-                nn.init.xavier_uniform_(param)
-            elif 'bias' in name:
-                nn.init.zeros_(param)
+    @property
+    def temperature(self) -> torch.Tensor:
+        """Get temperature value (clamped for stability)."""
+        return torch.exp(self.log_temp.clamp(-4.6, 4.6))  # ~[0.01, 100]
     
     def forward(
         self,
-        motion: torch.Tensor,
-        lengths: torch.Tensor = None
-    ) -> torch.Tensor:
+        text_emb: torch.Tensor,
+        motion_emb: torch.Tensor,
+        normalize: bool = True
+    ) -> tuple:
         """
-        Encode motion sequences.
-        
         Args:
-            motion: (B, T, D) motion features
-            lengths: (B,) sequence lengths
-            
+            text_emb: (B, D) text embeddings
+            motion_emb: (B, D) motion embeddings
+            normalize: Whether to L2 normalize embeddings
+        
         Returns:
-            embeddings: (B, output_dim) motion embeddings
+            loss: Symmetric InfoNCE loss
+            metrics: Dict with loss components and accuracy
         """
-        B, T, D = motion.shape
+        B = text_emb.shape[0]
+        device = text_emb.device
         
-        # Project input
-        x = self.input_proj(motion)  # (B, T, hidden_dim)
+        # L2 normalize for cosine similarity
+        if normalize:
+            text_emb = F.normalize(text_emb, p=2, dim=-1)
+            motion_emb = F.normalize(motion_emb, p=2, dim=-1)
         
-        # Handle variable lengths
-        if lengths is not None:
-            # Pack sequences
-            sorted_lengths, sort_idx = lengths.sort(descending=True)
-            sorted_x = x[sort_idx]
+        # Compute similarity matrix: (B, B)
+        # sim[i, j] = cosine_similarity(text[i], motion[j])
+        logits = torch.matmul(text_emb, motion_emb.t()) / self.temperature
+        
+        # Labels: diagonal elements are positives (text[i] matches motion[i])
+        labels = torch.arange(B, device=device)
+        
+        # Symmetric cross-entropy loss
+        loss_t2m = F.cross_entropy(logits, labels)  # Text → Motion
+        loss_m2t = F.cross_entropy(logits.t(), labels)  # Motion → Text
+        loss = (loss_t2m + loss_m2t) / 2
+        
+        # Compute accuracy metrics
+        with torch.no_grad():
+            # Top-1 accuracy
+            t2m_pred = logits.argmax(dim=1)
+            m2t_pred = logits.t().argmax(dim=1)
+            acc_t2m = (t2m_pred == labels).float().mean()
+            acc_m2t = (m2t_pred == labels).float().mean()
+            acc = (acc_t2m + acc_m2t) / 2
             
-            packed = nn.utils.rnn.pack_padded_sequence(
-                sorted_x,
-                sorted_lengths.cpu().clamp(min=1),
-                batch_first=True,
-                enforce_sorted=True
-            )
+            # Top-k accuracy (useful for evaluation)
+            if B >= 5:
+                _, topk_t2m = logits.topk(5, dim=1)
+                _, topk_m2t = logits.t().topk(5, dim=1)
+                top5_t2m = (topk_t2m == labels.unsqueeze(1)).any(dim=1).float().mean()
+                top5_m2t = (topk_m2t == labels.unsqueeze(1)).any(dim=1).float().mean()
+                top5_acc = (top5_t2m + top5_m2t) / 2
+            else:
+                top5_acc = acc
             
-            # Encode
-            _, hidden = self.gru(packed)  # hidden: (num_layers*2, B, hidden_dim)
-            
-            # Unsort
-            _, unsort_idx = sort_idx.sort()
-            hidden = hidden[:, unsort_idx, :]
-        else:
-            _, hidden = self.gru(x)
+            # Mean positive/negative similarities for logging
+            pos_sim = logits.diag().mean()
+            # Mask out diagonal for negative similarities
+            mask = ~torch.eye(B, dtype=torch.bool, device=device)
+            neg_sim = logits[mask].mean()
         
-        # Concatenate forward and backward final hidden states
-        hidden_cat = torch.cat([hidden[-2], hidden[-1]], dim=-1)  # (B, hidden_dim*2)
+        metrics = {
+            'loss': loss.item(),
+            'loss_t2m': loss_t2m.item(),
+            'loss_m2t': loss_m2t.item(),
+            'acc': acc.item(),
+            'acc_t2m': acc_t2m.item(),
+            'acc_m2t': acc_m2t.item(),
+            'top5_acc': top5_acc.item(),
+            'pos_sim': pos_sim.item(),
+            'neg_sim': neg_sim.item(),
+            'temperature': self.temperature.item()
+        }
         
-        # Project to output space
-        embeddings = self.output_proj(hidden_cat)  # (B, output_dim)
-        
-        return embeddings
+        return loss, metrics
 
 
 class TextMotionAlignmentModel(nn.Module):
     """
-    Text-Motion Alignment Model.
+    Text-Motion Alignment Model using Pre-trained RVQ-VAE.
     
-    Uses contrastive learning to map text and motion to a shared space.
+    Hybrid approach supporting two loss types:
+    
+    1. T2M-style (loss_type='margin'):
+       - Margin-based contrastive loss with shifted negatives
+       - Raw Euclidean distance (no L2 normalization)
+       - B negative pairs per batch
+    
+    2. CLIP-style (loss_type='infonce'):
+       - InfoNCE loss with all-batch negatives
+       - L2 normalized cosine similarity
+       - B × (B-1) negative pairs per batch (much more discriminative)
+    
+    Architecture:
+        Motion: RVQ-VAE Encoder (optionally fine-tunable) → Pool → Projection → shared space
+        Text:   CLIP (frozen) → Projection → shared space
     """
     
     def __init__(
         self,
-        motion_dim: int,
+        rvq_vae: RVQVAE,
         clip_dim: int = 512,
-        hidden_dim: int = 512,
         shared_dim: int = 512,
+        hidden_dim: int = 1024,
+        margin: float = 3.0,
         temperature: float = 0.07,
+        loss_type: str = 'infonce',
+        freeze_rvq: bool = True,
         device: str = 'cuda'
     ):
+        """
+        Args:
+            rvq_vae: Pre-trained RVQ-VAE model
+            clip_dim: CLIP embedding dimension (512 for ViT-B/32)
+            shared_dim: Shared embedding space dimension (T2M uses 512)
+            hidden_dim: Hidden dimension for projectors (T2M uses 1024)
+            margin: Margin for contrastive loss (T2M style, default 3.0)
+            temperature: Temperature for InfoNCE loss (CLIP style, default 0.07)
+            loss_type: 'margin' for T2M-style or 'infonce' for CLIP-style
+            freeze_rvq: Whether to freeze RVQ-VAE encoder
+            device: Device to use
+        """
         super().__init__()
         
         self.device = device
+        self.margin = margin
         self.temperature = temperature
+        self.loss_type = loss_type
         self.shared_dim = shared_dim
         
-        # Motion encoder
-        self.motion_encoder = MotionEncoder(
-            input_dim=motion_dim,
-            hidden_dim=hidden_dim,
-            output_dim=shared_dim
-        )
+        # === Use existing RVQ-VAE encoder ===
+        self.rvq_vae = rvq_vae
+        self.rvq_latent_dim = rvq_vae.latent_dim
+        self.downsampling_ratio = rvq_vae.downsampling_ratio
         
-        # Text projection (from CLIP space to shared space)
-        self.text_projector = nn.Sequential(
-            nn.Linear(clip_dim, hidden_dim),
+        if freeze_rvq:
+            for param in self.rvq_vae.parameters():
+                param.requires_grad = False
+            self.rvq_vae.eval()
+        self.freeze_rvq = freeze_rvq
+        
+        # === Motion projection (from RVQ latent to shared space) ===
+        # T2M style: Linear → LayerNorm → LeakyReLU → Linear
+        self.motion_projector = nn.Sequential(
+            nn.Linear(self.rvq_latent_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
-            nn.ReLU(),
-            nn.Dropout(0.1),
+            nn.LeakyReLU(0.2, inplace=True),
             nn.Linear(hidden_dim, shared_dim)
         )
         
-        # CLIP text encoder (frozen)
+        # === Text projection (from CLIP to shared space) ===
+        # T2M style: Linear → LayerNorm → LeakyReLU → Linear
+        self.text_projector = nn.Sequential(
+            nn.Linear(clip_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Linear(hidden_dim, shared_dim)
+        )
+        
+        # === CLIP text encoder (frozen) - kept for sign language ===
         self.clip_encoder = CLIPTextEncoder(
             clip_version="ViT-B/32",
             device=device,
             freeze=True
         )
         
-        # Learnable temperature (like CLIP)
-        self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / temperature))
+        # === Contrastive loss (configurable) ===
+        if loss_type == 'margin':
+            self.contrastive_loss = ContrastiveLoss(margin=margin)
+            self.infonce_loss = None
+        elif loss_type == 'infonce':
+            self.contrastive_loss = None
+            self.infonce_loss = InfoNCELoss(temperature=temperature, learnable_temp=True)
+        else:
+            raise ValueError(f"Unknown loss_type: {loss_type}. Use 'margin' or 'infonce'")
         
         self.to(device)
         self._init_weights()
     
     def _init_weights(self):
+        """Initialize projection head weights (T2M style: Xavier)."""
         for name, module in self.named_modules():
-            if isinstance(module, nn.Linear) and 'clip' not in name:
-                nn.init.xavier_uniform_(module.weight)
+            if isinstance(module, nn.Linear) and 'clip' not in name and 'rvq' not in name:
+                nn.init.xavier_normal_(module.weight)
                 if module.bias is not None:
-                    nn.init.zeros_(module.bias)
-    
-    def encode_text(self, texts: list) -> torch.Tensor:
-        """Encode text to shared embedding space."""
-        with torch.no_grad():
-            clip_embeddings = self.clip_encoder.encode_text(texts)  # (B, 512)
-        
-        # Project to shared space
-        text_embeddings = self.text_projector(clip_embeddings)  # (B, shared_dim)
-        
-        # L2 normalize
-        text_embeddings = F.normalize(text_embeddings, dim=-1)
-        
-        return text_embeddings
+                    nn.init.constant_(module.bias, 0)
     
     def encode_motion(
         self,
         motion: torch.Tensor,
         lengths: torch.Tensor = None
     ) -> torch.Tensor:
-        """Encode motion to shared embedding space."""
-        motion_embeddings = self.motion_encoder(motion, lengths)  # (B, shared_dim)
+        """
+        Encode motion using RVQ-VAE encoder → pool → project.
         
-        # L2 normalize
-        motion_embeddings = F.normalize(motion_embeddings, dim=-1)
+        Args:
+            motion: (B, T, D) motion features (T=frames, D=motion_dim)
+            lengths: (B,) sequence lengths
         
-        return motion_embeddings
+        Returns:
+            motion_emb: (B, shared_dim) raw embeddings (no L2 norm - T2M style)
+        """
+        B, T, D = motion.shape
+        
+        # RVQ-VAE expects (B, D, T) - channels first
+        motion_t = motion.permute(0, 2, 1)  # (B, D, T)
+        
+        # Encode through RVQ-VAE encoder
+        if self.freeze_rvq:
+            with torch.no_grad():
+                latent = self.rvq_vae.encoder(motion_t)  # (B, latent_dim, n)
+        else:
+            latent = self.rvq_vae.encoder(motion_t)
+        
+        n = latent.shape[-1]
+        
+        # Pool over time dimension with length masking
+        if lengths is not None:
+            # Compute downsampled lengths
+            ds_lengths = (lengths.float() / self.downsampling_ratio).ceil().long().clamp(min=1, max=n)
+            
+            # Masked mean pooling
+            mask = torch.arange(n, device=latent.device).unsqueeze(0) < ds_lengths.unsqueeze(1)
+            mask = mask.unsqueeze(1).float()  # (B, 1, n)
+            pooled = (latent * mask).sum(dim=-1) / mask.sum(dim=-1).clamp(min=1)  # (B, latent_dim)
+        else:
+            pooled = latent.mean(dim=-1)  # (B, latent_dim)
+        
+        # Project to shared space (NO L2 normalization - T2M style)
+        motion_emb = self.motion_projector(pooled)  # (B, shared_dim)
+        
+        return motion_emb
+    
+    def encode_text(self, texts: list) -> torch.Tensor:
+        """
+        Encode text using CLIP → project.
+        
+        Args:
+            texts: List of B text strings
+        
+        Returns:
+            text_emb: (B, shared_dim) raw embeddings (no L2 norm - T2M style)
+        """
+        with torch.no_grad():
+            clip_emb = self.clip_encoder.encode_text(texts)  # (B, 512)
+        
+        # Project to shared space (NO L2 normalization - T2M style)
+        text_emb = self.text_projector(clip_emb)  # (B, shared_dim)
+        
+        return text_emb
     
     def forward(
         self,
@@ -246,48 +408,79 @@ class TextMotionAlignmentModel(nn.Module):
         """
         Forward pass for contrastive training.
         
+        Supports two loss types:
+        - 'margin': T2M-style with shifted negatives (B negative pairs)
+        - 'infonce': CLIP-style with all-batch negatives (B×(B-1) pairs)
+        
         Args:
             texts: List of B text strings
             motion: (B, T, D) motion sequences
             lengths: (B,) motion lengths
             
         Returns:
-            loss: InfoNCE contrastive loss
-            metrics: Dict with loss components
+            loss: Contrastive loss
+            metrics: Dict with loss components and metrics
         """
-        # Encode both modalities
-        text_embeddings = self.encode_text(texts)  # (B, shared_dim)
-        motion_embeddings = self.encode_motion(motion, lengths)  # (B, shared_dim)
-        
-        # Compute similarity matrix
-        logit_scale = self.logit_scale.exp().clamp(max=100)
-        
-        # (B, B) similarity matrix
-        logits_per_text = logit_scale * text_embeddings @ motion_embeddings.T
-        logits_per_motion = logit_scale * motion_embeddings @ text_embeddings.T
-        
-        # Ground truth: diagonal is the matching pair
         B = len(texts)
-        labels = torch.arange(B, device=self.device)
         
-        # Symmetric InfoNCE loss
-        loss_t2m = F.cross_entropy(logits_per_text, labels)
-        loss_m2t = F.cross_entropy(logits_per_motion, labels)
-        loss = (loss_t2m + loss_m2t) / 2
+        # Encode both modalities
+        text_emb = self.encode_text(texts)  # (B, shared_dim)
+        motion_emb = self.encode_motion(motion, lengths)  # (B, shared_dim)
         
-        # Compute accuracy for monitoring
-        with torch.no_grad():
-            acc_t2m = (logits_per_text.argmax(dim=1) == labels).float().mean()
-            acc_m2t = (logits_per_motion.argmax(dim=1) == labels).float().mean()
-        
-        metrics = {
-            'loss': loss.item(),
-            'loss_t2m': loss_t2m.item(),
-            'loss_m2t': loss_m2t.item(),
-            'acc_t2m': acc_t2m.item(),
-            'acc_m2t': acc_m2t.item(),
-            'logit_scale': logit_scale.item()
-        }
+        if self.loss_type == 'infonce':
+            # === InfoNCE: All-batch negatives ===
+            # Uses L2 normalization + cosine similarity
+            loss, metrics = self.infonce_loss(text_emb, motion_emb, normalize=True)
+            
+            # Add additional metrics for compatibility
+            with torch.no_grad():
+                # Compute Euclidean distances for comparison
+                text_norm = F.normalize(text_emb, p=2, dim=-1)
+                motion_norm = F.normalize(motion_emb, p=2, dim=-1)
+                pos_dist = F.pairwise_distance(text_norm, motion_norm).mean()
+                metrics['pos_dist'] = pos_dist.item()
+                metrics['neg_dist'] = 0.0  # Not applicable for InfoNCE
+                metrics['loss_pos'] = metrics['loss_t2m']
+                metrics['loss_neg'] = metrics['loss_m2t']
+            
+        else:
+            # === Margin-based: T2M-style shifted negatives ===
+            # Uses raw Euclidean distance (no L2 norm)
+            
+            # Positive pairs: text[i] with motion[i]
+            pos_labels = torch.zeros(B, device=self.device)  # 0 = positive pair
+            loss_pos = self.contrastive_loss(text_emb, motion_emb, pos_labels)
+            
+            # Negative pairs: text[i] with motion[(i+shift) % B]
+            shift = np.random.randint(1, B)  # Ensure shift >= 1
+            neg_idx = np.arange(shift, B + shift) % B
+            mis_motion_emb = motion_emb[neg_idx]
+            
+            neg_labels = torch.ones(B, device=self.device)  # 1 = negative pair
+            loss_neg = self.contrastive_loss(text_emb, mis_motion_emb, neg_labels)
+            
+            # Total loss
+            loss = loss_pos + loss_neg
+            
+            # Compute distances for logging
+            with torch.no_grad():
+                pos_dist = F.pairwise_distance(text_emb, motion_emb).mean()
+                neg_dist = F.pairwise_distance(text_emb, mis_motion_emb).mean()
+                
+                # Accuracy: positive distance < negative distance
+                pos_dists = F.pairwise_distance(text_emb, motion_emb)
+                neg_dists = F.pairwise_distance(text_emb, mis_motion_emb)
+                acc = (pos_dists < neg_dists).float().mean()
+            
+            metrics = {
+                'loss': loss.item(),
+                'loss_pos': loss_pos.item(),
+                'loss_neg': loss_neg.item(),
+                'pos_dist': pos_dist.item(),
+                'neg_dist': neg_dist.item(),
+                'acc': acc.item(),
+                'margin': self.margin
+            }
         
         return loss, metrics
     
@@ -298,15 +491,36 @@ class TextMotionAlignmentModel(nn.Module):
         lengths: torch.Tensor = None
     ):
         """
-        Get co-embeddings for evaluation (MoMask-compatible interface).
+        Get co-embeddings for evaluation (compatible interface).
+        
+        Note: Returns raw embeddings without L2 normalization (T2M style).
+        Use Euclidean distance for similarity computation.
         
         Returns:
             text_embeddings: (B, shared_dim)
             motion_embeddings: (B, shared_dim)
         """
-        text_embeddings = self.encode_text(texts)
-        motion_embeddings = self.encode_motion(motion, lengths)
-        return text_embeddings, motion_embeddings
+        text_emb = self.encode_text(texts)
+        motion_emb = self.encode_motion(motion, lengths)
+        return text_emb, motion_emb
+    
+    def get_embedding_distances(
+        self,
+        texts: list,
+        motion: torch.Tensor,
+        lengths: torch.Tensor = None
+    ) -> torch.Tensor:
+        """
+        Compute pairwise Euclidean distances between text and motion embeddings.
+        
+        Useful for evaluation (R-Precision, Matching Score).
+        
+        Returns:
+            distances: (B,) Euclidean distances for each pair
+        """
+        text_emb = self.encode_text(texts)
+        motion_emb = self.encode_motion(motion, lengths)
+        return F.pairwise_distance(text_emb, motion_emb)
 
 
 def train_epoch(
@@ -316,13 +530,23 @@ def train_epoch(
     device: str,
     epoch: int
 ) -> dict:
-    """Train for one epoch."""
+    """Train for one epoch using contrastive loss."""
     model.train()
+    # Keep RVQ-VAE in eval mode if frozen
+    if model.freeze_rvq:
+        model.rvq_vae.eval()
     
     total_loss = 0
-    total_acc_t2m = 0
-    total_acc_m2t = 0
+    total_loss_pos = 0
+    total_loss_neg = 0
+    total_pos_dist = 0
+    total_neg_dist = 0
+    total_acc = 0
+    total_top5_acc = 0
+    total_temperature = 0
     num_batches = 0
+    
+    is_infonce = model.loss_type == 'infonce'
     
     pbar = tqdm(dataloader, desc=f"Epoch {epoch}")
     for texts, motion, lengths in pbar:
@@ -336,26 +560,50 @@ def train_epoch(
         loss.backward()
         
         # Gradient clipping
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.5)
         
         optimizer.step()
         
         total_loss += metrics['loss']
-        total_acc_t2m += metrics['acc_t2m']
-        total_acc_m2t += metrics['acc_m2t']
+        total_loss_pos += metrics['loss_pos']
+        total_loss_neg += metrics['loss_neg']
+        total_pos_dist += metrics['pos_dist']
+        total_neg_dist += metrics.get('neg_dist', 0)
+        total_acc += metrics['acc']
+        total_top5_acc += metrics.get('top5_acc', metrics['acc'])
+        total_temperature += metrics.get('temperature', 0)
         num_batches += 1
         
-        pbar.set_postfix({
-            'loss': f"{metrics['loss']:.4f}",
-            'acc_t2m': f"{metrics['acc_t2m']:.2%}",
-            'acc_m2t': f"{metrics['acc_m2t']:.2%}"
-        })
+        # Show relevant metrics based on loss type
+        if is_infonce:
+            pbar.set_postfix({
+                'loss': f"{metrics['loss']:.4f}",
+                'acc': f"{metrics['acc']:.2%}",
+                'top5': f"{metrics['top5_acc']:.2%}",
+                'temp': f"{metrics['temperature']:.3f}"
+            })
+        else:
+            pbar.set_postfix({
+                'loss': f"{metrics['loss']:.4f}",
+                'pos_d': f"{metrics['pos_dist']:.2f}",
+                'neg_d': f"{metrics['neg_dist']:.2f}",
+                'acc': f"{metrics['acc']:.2%}"
+            })
     
-    return {
+    result = {
         'loss': total_loss / num_batches,
-        'acc_t2m': total_acc_t2m / num_batches,
-        'acc_m2t': total_acc_m2t / num_batches
+        'loss_pos': total_loss_pos / num_batches,
+        'loss_neg': total_loss_neg / num_batches,
+        'pos_dist': total_pos_dist / num_batches,
+        'neg_dist': total_neg_dist / num_batches,
+        'acc': total_acc / num_batches
     }
+    
+    if is_infonce:
+        result['top5_acc'] = total_top5_acc / num_batches
+        result['temperature'] = total_temperature / num_batches
+    
+    return result
 
 
 @torch.no_grad()
@@ -364,13 +612,20 @@ def validate(
     dataloader: DataLoader,
     device: str
 ) -> dict:
-    """Validate the model."""
+    """Validate the model using contrastive metrics."""
     model.eval()
     
     total_loss = 0
-    total_acc_t2m = 0
-    total_acc_m2t = 0
+    total_loss_pos = 0
+    total_loss_neg = 0
+    total_pos_dist = 0
+    total_neg_dist = 0
+    total_acc = 0
+    total_top5_acc = 0
+    total_temperature = 0
     num_batches = 0
+    
+    is_infonce = model.loss_type == 'infonce'
     
     for texts, motion, lengths in tqdm(dataloader, desc="Validating"):
         motion = motion.to(device)
@@ -379,48 +634,81 @@ def validate(
         loss, metrics = model(texts, motion, lengths)
         
         total_loss += metrics['loss']
-        total_acc_t2m += metrics['acc_t2m']
-        total_acc_m2t += metrics['acc_m2t']
+        total_loss_pos += metrics['loss_pos']
+        total_loss_neg += metrics['loss_neg']
+        total_pos_dist += metrics['pos_dist']
+        total_neg_dist += metrics.get('neg_dist', 0)
+        total_acc += metrics['acc']
+        total_top5_acc += metrics.get('top5_acc', metrics['acc'])
+        total_temperature += metrics.get('temperature', 0)
         num_batches += 1
     
-    return {
+    result = {
         'loss': total_loss / num_batches,
-        'acc_t2m': total_acc_t2m / num_batches,
-        'acc_m2t': total_acc_m2t / num_batches
+        'loss_pos': total_loss_pos / num_batches,
+        'loss_neg': total_loss_neg / num_batches,
+        'pos_dist': total_pos_dist / num_batches,
+        'neg_dist': total_neg_dist / num_batches,
+        'acc': total_acc / num_batches
     }
+    
+    if is_infonce:
+        result['top5_acc'] = total_top5_acc / num_batches
+        result['temperature'] = total_temperature / num_batches
+    
+    return result
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Text-Motion Alignment Model")
+    parser = argparse.ArgumentParser(description="Train Text-Motion Alignment with RVQ-VAE")
     
     # Data
     parser.add_argument("--motion_dir", type=str, required=True,
                         help="Directory containing motion .npy files")
     parser.add_argument("--metadata_dir", type=str, required=True,
                         help="Directory containing metadata")
-    parser.add_argument("--text_source", type=str, default="sentence",
-                        choices=["sentence", "gloss"],
-                        help="Text source for training")
+    parser.add_argument("--text_source", type=str, default="both",
+                        choices=["sentence", "gloss", "both", "random"],
+                        help="Text source for training (default: both)")
+    parser.add_argument("--split_file", type=str, default=None,
+                        help="Optional split file for training IDs")
+    
+    # RVQ-VAE
+    parser.add_argument("--vq_path", type=str, required=True,
+                        help="Path to trained RVQ-VAE checkpoint")
+    parser.add_argument("--freeze_rvq", action="store_true", default=True,
+                        help="Freeze RVQ-VAE encoder (default: True)")
+    parser.add_argument("--no_freeze_rvq", action="store_false", dest="freeze_rvq",
+                        help="Fine-tune RVQ-VAE encoder")
     
     # Model
-    parser.add_argument("--hidden_dim", type=int, default=512,
-                        help="Hidden dimension")
+    parser.add_argument("--hidden_dim", type=int, default=1024,
+                        help="Hidden dimension for projectors (T2M uses 1024)")
     parser.add_argument("--shared_dim", type=int, default=512,
-                        help="Shared embedding dimension")
+                        help="Shared embedding dimension (T2M uses 512)")
+    parser.add_argument("--loss_type", type=str, default="infonce",
+                        choices=["margin", "infonce"],
+                        help="Loss type: 'margin' (T2M-style) or 'infonce' (CLIP-style, recommended)")
+    parser.add_argument("--margin", type=float, default=3.0,
+                        help="Margin for contrastive loss (only for loss_type='margin')")
     parser.add_argument("--temperature", type=float, default=0.07,
-                        help="Initial temperature for contrastive loss")
+                        help="Temperature for InfoNCE loss (only for loss_type='infonce')")
     
     # Training
     parser.add_argument("--epochs", type=int, default=100,
                         help="Number of training epochs")
     parser.add_argument("--batch_size", type=int, default=64,
                         help="Batch size")
-    parser.add_argument("--lr", type=float, default=1e-4,
+    parser.add_argument("--lr", type=float, default=2e-4,
                         help="Learning rate")
     parser.add_argument("--weight_decay", type=float, default=0.01,
                         help="Weight decay")
     parser.add_argument("--train_split", type=float, default=0.9,
                         help="Train/val split ratio")
+    parser.add_argument("--max_motion_length", type=int, default=320,
+                        help="Maximum motion sequence length")
+    parser.add_argument("--min_motion_length", type=int, default=24,
+                        help="Minimum motion sequence length")
     
     # Output
     parser.add_argument("--output_dir", type=str, default="models",
@@ -436,6 +724,14 @@ def main():
     parser.add_argument("--num_workers", type=int, default=4,
                         help="Number of dataloader workers")
     
+    # Wandb
+    parser.add_argument("--wandb", action="store_true", default=True,
+                        help="Enable Weights & Biases logging")
+    parser.add_argument("--wandb_project", type=str, default="Motion-S Evaluator",
+                        help="Wandb project name")
+    parser.add_argument("--wandb_run_name", type=str, default=None,
+                        help="Wandb run name (default: auto-generated)")
+    
     args = parser.parse_args()
     
     # Set seed
@@ -450,7 +746,26 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Load normalization stats
+    # =========================================================================
+    # 1. Load RVQ-VAE
+    # =========================================================================
+    print("\n" + "="*60)
+    print("Loading RVQ-VAE model...")
+    print("="*60)
+    
+    rvq_vae, vq_config = load_rvq_vae(args.vq_path, device)
+    motion_dim = vq_config.get('input_dim', vq_config.get('D_POSE', 668))
+    rvq_latent_dim = vq_config.get('latent_dim', 256)
+    
+    print(f"RVQ-VAE loaded:")
+    print(f"  Motion dim: {motion_dim}")
+    print(f"  Latent dim: {rvq_latent_dim}")
+    print(f"  Downsampling ratio: {rvq_vae.downsampling_ratio}")
+    print(f"  Freeze encoder: {args.freeze_rvq}")
+    
+    # =========================================================================
+    # 2. Load normalization stats
+    # =========================================================================
     motion_dir = Path(args.motion_dir)
     stats_path = motion_dir.parent / "motion_stats.npz"
     
@@ -458,23 +773,22 @@ def main():
         stats = np.load(stats_path)
         mean = stats['mean']
         std = stats['std']
-        print(f"Loaded normalization stats from {stats_path}")
+        print(f"\nLoaded normalization stats from {stats_path}")
     else:
-        # Compute stats from data using online/streaming algorithm (Welford's)
-        print("Computing normalization stats (streaming to save RAM)...")
+        # Compute stats from data
+        print("\nComputing normalization stats...")
         files = list(motion_dir.glob("*.npy"))[:1000]
         
-        # Get dimension from first file
         sample = np.load(files[0], mmap_mode='r')
         D = sample.shape[1]
         del sample
         
-        # Welford's online algorithm for mean and variance
+        # Welford's online algorithm
         n = 0
         mean = np.zeros(D, dtype=np.float64)
         M2 = np.zeros(D, dtype=np.float64)
         
-        for f in tqdm(files):
+        for f in tqdm(files, desc="Computing stats"):
             motion = np.load(f, mmap_mode='r')
             for frame in motion:
                 n += 1
@@ -487,31 +801,30 @@ def main():
         variance = M2 / n if n > 0 else M2
         std = np.sqrt(variance).astype(np.float32)
         mean = mean.astype(np.float32)
-        std = np.where(std < 1e-6, 1.0, std)  # Avoid division by zero
+        std = np.where(std < 1e-6, 1.0, std)
         np.savez(stats_path, mean=mean, std=std)
         print(f"Saved normalization stats to {stats_path}")
     
-    # Get motion dimension
-    sample_file = list(motion_dir.glob("*.npy"))[0]
-    motion_dim = np.load(sample_file).shape[1]
-    print(f"Motion dimension: {motion_dim}")
+    # =========================================================================
+    # 3. Create datasets
+    # =========================================================================
+    print("\n" + "="*60)
+    print(f"Creating datasets with text_source='{args.text_source}'...")
+    print("="*60)
     
-    # Create datasets
-    print("\nLoading datasets...")
-    
-    # Get all valid IDs and split
     metadata_dir = Path(args.metadata_dir)
+    
+    # Get all valid IDs
     all_ids = []
     for f in motion_dir.glob("*.npy"):
         sid = f.stem
         metadata_path = metadata_dir / sid / "metadata.txt"
         if metadata_path.exists():
             try:
-                # Use mmap to check length without loading into RAM
                 motion = np.load(f, mmap_mode='r')
-                if len(motion) >= 24:  # min_motion_length
+                if len(motion) >= args.min_motion_length:
                     all_ids.append(sid)
-                del motion  # Release mmap
+                del motion
             except:
                 continue
     
@@ -542,10 +855,10 @@ def main():
         mean=mean,
         std=std,
         split_file=str(split_dir / "train_align.txt"),
-        max_motion_length=320,
-        min_motion_length=24,
+        max_motion_length=args.max_motion_length,
+        min_motion_length=args.min_motion_length,
         unit_length=4,
-        text_source=args.text_source,
+        text_source=args.text_source,  # Use specified text source
         cache_data=False
     )
     
@@ -555,8 +868,8 @@ def main():
         mean=mean,
         std=std,
         split_file=str(split_dir / "val_align.txt"),
-        max_motion_length=320,
-        min_motion_length=24,
+        max_motion_length=args.max_motion_length,
+        min_motion_length=args.min_motion_length,
         unit_length=4,
         text_source=args.text_source,
         cache_data=False
@@ -582,24 +895,96 @@ def main():
         pin_memory=True
     )
     
-    # Create model
-    print("\nCreating model...")
+    # =========================================================================
+    # 4. Create model
+    # =========================================================================
+    print("\n" + "="*60)
+    print("Creating Text-Motion Alignment model...")
+    print("="*60)
+    
+    # Use specified shared dim
+    shared_dim = args.shared_dim
+    
     model = TextMotionAlignmentModel(
-        motion_dim=motion_dim,
+        rvq_vae=rvq_vae,
         clip_dim=512,
         hidden_dim=args.hidden_dim,
-        shared_dim=args.shared_dim,
+        shared_dim=shared_dim,
+        margin=args.margin,
         temperature=args.temperature,
+        loss_type=args.loss_type,
+        freeze_rvq=args.freeze_rvq,
         device=device
     )
     
     # Count parameters
-    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"Trainable parameters: {trainable_params:,}")
-    print(f"Total parameters: {total_params:,}")
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    frozen_params = total_params - trainable_params
     
-    # Create optimizer and scheduler
+    print(f"\nModel parameters:")
+    print(f"  Total: {total_params:,}")
+    print(f"  Trainable: {trainable_params:,}")
+    print(f"  Frozen: {frozen_params:,}")
+    print(f"\nContrastive Learning Settings:")
+    print(f"  Loss type: {args.loss_type}")
+    print(f"  Shared dim: {shared_dim}")
+    print(f"  Hidden dim: {args.hidden_dim}")
+    if args.loss_type == 'margin':
+        print(f"  Margin: {args.margin} (T2M-style)")
+    else:
+        print(f"  Temperature: {args.temperature} (learnable)")
+        print(f"  Negative pairs per batch: {args.batch_size} × {args.batch_size - 1} = {args.batch_size * (args.batch_size - 1)}")
+    print(f"  Freeze RVQ: {args.freeze_rvq}")
+    print(f"  Text source: {args.text_source}")
+    
+    # =========================================================================
+    # 5. Initialize Wandb
+    # =========================================================================
+    use_wandb = args.wandb and WANDB_AVAILABLE
+    if args.wandb and not WANDB_AVAILABLE:
+        print("\nWarning: wandb requested but not installed. Install with: pip install wandb")
+    
+    if use_wandb:
+        run_name = args.wandb_run_name or f"align_{args.loss_type}_{args.text_source}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        wandb.init(
+            project=args.wandb_project,
+            name=run_name,
+            config={
+                # Data
+                "motion_dir": str(args.motion_dir),
+                "metadata_dir": str(args.metadata_dir),
+                "text_source": args.text_source,
+                "max_motion_length": args.max_motion_length,
+                "min_motion_length": args.min_motion_length,
+                "train_samples": len(train_ids),
+                "val_samples": len(val_ids),
+                # Model
+                "motion_dim": motion_dim,
+                "rvq_latent_dim": rvq_latent_dim,
+                "hidden_dim": args.hidden_dim,
+                "shared_dim": shared_dim,
+                "loss_type": args.loss_type,
+                "margin": args.margin,
+                "temperature": args.temperature,
+                "freeze_rvq": args.freeze_rvq,
+                # Training
+                "epochs": args.epochs,
+                "batch_size": args.batch_size,
+                "lr": args.lr,
+                "weight_decay": args.weight_decay,
+                "train_split": args.train_split,
+                # Parameters
+                "total_params": total_params,
+                "trainable_params": trainable_params,
+                "frozen_params": frozen_params,
+            }
+        )
+        print(f"\n✓ Wandb initialized: {args.wandb_project}/{run_name}")
+    
+    # =========================================================================
+    # 6. Create optimizer and scheduler
+    # =========================================================================
     optimizer = AdamW(
         filter(lambda p: p.requires_grad, model.parameters()),
         lr=args.lr,
@@ -612,11 +997,15 @@ def main():
         eta_min=args.lr * 0.01
     )
     
-    # Training loop
+    # =========================================================================
+    # 7. Training loop
+    # =========================================================================
     print("\n" + "="*60)
-    print("Starting training...")
+    loss_desc = "InfoNCE (all-batch negatives)" if args.loss_type == 'infonce' else "Margin-based (T2M-style)"
+    print(f"Starting training with {loss_desc}...")
     print("="*60)
     
+    best_val_loss = float('inf')
     best_val_acc = 0
     history = []
     
@@ -630,14 +1019,32 @@ def main():
         # Update scheduler
         scheduler.step()
         
-        # Log
+        # Log metrics
         print(f"\nEpoch {epoch}/{args.epochs}")
-        print(f"  Train - Loss: {train_metrics['loss']:.4f}, "
-              f"Acc T2M: {train_metrics['acc_t2m']:.2%}, "
-              f"Acc M2T: {train_metrics['acc_m2t']:.2%}")
-        print(f"  Val   - Loss: {val_metrics['loss']:.4f}, "
-              f"Acc T2M: {val_metrics['acc_t2m']:.2%}, "
-              f"Acc M2T: {val_metrics['acc_m2t']:.2%}")
+        if args.loss_type == 'infonce':
+            # InfoNCE logging
+            print(f"  Train - Loss: {train_metrics['loss']:.4f}, "
+                  f"Acc: {train_metrics['acc']:.2%}, "
+                  f"Top-5: {train_metrics['top5_acc']:.2%}, "
+                  f"Temp: {train_metrics['temperature']:.3f}")
+            print(f"  Val   - Loss: {val_metrics['loss']:.4f}, "
+                  f"Acc: {val_metrics['acc']:.2%}, "
+                  f"Top-5: {val_metrics['top5_acc']:.2%}, "
+                  f"Temp: {val_metrics['temperature']:.3f}")
+        else:
+            # Margin-based logging (T2M style)
+            print(f"  Train - Loss: {train_metrics['loss']:.4f}, "
+                  f"Pos Loss: {train_metrics['loss_pos']:.4f}, "
+                  f"Neg Loss: {train_metrics['loss_neg']:.4f}")
+            print(f"          Pos Dist: {train_metrics['pos_dist']:.3f}, "
+                  f"Neg Dist: {train_metrics['neg_dist']:.3f}, "
+                  f"Acc: {train_metrics['acc']:.2%}")
+            print(f"  Val   - Loss: {val_metrics['loss']:.4f}, "
+                  f"Pos Loss: {val_metrics['loss_pos']:.4f}, "
+                  f"Neg Loss: {val_metrics['loss_neg']:.4f}")
+            print(f"          Pos Dist: {val_metrics['pos_dist']:.3f}, "
+                  f"Neg Dist: {val_metrics['neg_dist']:.3f}, "
+                  f"Acc: {val_metrics['acc']:.2%}")
         
         # Track history
         history.append({
@@ -647,9 +1054,41 @@ def main():
             'lr': scheduler.get_last_lr()[0]
         })
         
-        # Save best model
-        val_acc = (val_metrics['acc_t2m'] + val_metrics['acc_m2t']) / 2
-        if val_acc > best_val_acc:
+        # Log to wandb
+        if use_wandb:
+            wandb_log = {
+                'epoch': epoch,
+                'lr': scheduler.get_last_lr()[0],
+                # Train metrics
+                'train/loss': train_metrics['loss'],
+                'train/loss_pos': train_metrics['loss_pos'],
+                'train/loss_neg': train_metrics['loss_neg'],
+                'train/pos_dist': train_metrics['pos_dist'],
+                'train/neg_dist': train_metrics['neg_dist'],
+                'train/acc': train_metrics['acc'],
+                # Val metrics
+                'val/loss': val_metrics['loss'],
+                'val/loss_pos': val_metrics['loss_pos'],
+                'val/loss_neg': val_metrics['loss_neg'],
+                'val/pos_dist': val_metrics['pos_dist'],
+                'val/neg_dist': val_metrics['neg_dist'],
+                'val/acc': val_metrics['acc'],
+            }
+            # Add InfoNCE-specific metrics
+            if args.loss_type == 'infonce':
+                wandb_log.update({
+                    'train/top5_acc': train_metrics.get('top5_acc', train_metrics['acc']),
+                    'train/temperature': train_metrics.get('temperature', args.temperature),
+                    'val/top5_acc': val_metrics.get('top5_acc', val_metrics['acc']),
+                    'val/temperature': val_metrics.get('temperature', args.temperature),
+                })
+            wandb.log(wandb_log)
+        
+        # Save best model (T2M saves based on lowest val loss)
+        val_loss = val_metrics['loss']
+        val_acc = val_metrics['acc']
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
             best_val_acc = val_acc
             save_path = output_dir / "text_motion_align_best.pth"
             torch.save({
@@ -657,15 +1096,22 @@ def main():
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
+                'val_loss': val_loss,
                 'val_acc': val_acc,
                 'config': {
                     'motion_dim': motion_dim,
+                    'rvq_latent_dim': rvq_latent_dim,
                     'hidden_dim': args.hidden_dim,
-                    'shared_dim': args.shared_dim,
-                    'temperature': args.temperature
+                    'shared_dim': shared_dim,
+                    'loss_type': args.loss_type,
+                    'margin': args.margin,
+                    'temperature': args.temperature,
+                    'freeze_rvq': args.freeze_rvq,
+                    'text_source': args.text_source,
+                    'vq_path': args.vq_path
                 }
             }, save_path)
-            print(f"  ✓ Saved best model (val_acc: {val_acc:.2%})")
+            print(f"  ✓ Saved best model (val_loss: {val_loss:.4f}, acc: {val_acc:.2%})")
         
         # Save periodic checkpoint
         if epoch % args.save_every == 0:
@@ -675,12 +1121,19 @@ def main():
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
+                'val_loss': val_loss,
                 'val_acc': val_acc,
                 'config': {
                     'motion_dim': motion_dim,
+                    'rvq_latent_dim': rvq_latent_dim,
                     'hidden_dim': args.hidden_dim,
-                    'shared_dim': args.shared_dim,
-                    'temperature': args.temperature
+                    'shared_dim': shared_dim,
+                    'loss_type': args.loss_type,
+                    'margin': args.margin,
+                    'temperature': args.temperature,
+                    'freeze_rvq': args.freeze_rvq,
+                    'text_source': args.text_source,
+                    'vq_path': args.vq_path
                 }
             }, save_path)
     
@@ -691,15 +1144,40 @@ def main():
         'model_state_dict': model.state_dict(),
         'config': {
             'motion_dim': motion_dim,
+            'rvq_latent_dim': rvq_latent_dim,
             'hidden_dim': args.hidden_dim,
-            'shared_dim': args.shared_dim,
-            'temperature': args.temperature
+            'shared_dim': shared_dim,
+            'loss_type': args.loss_type,
+            'margin': args.margin,
+            'temperature': args.temperature,
+            'freeze_rvq': args.freeze_rvq,
+            'text_source': args.text_source,
+            'vq_path': args.vq_path
         }
     }, save_path)
     
     # Save training history
     with open(output_dir / "text_motion_align_history.json", 'w') as f:
         json.dump(history, f, indent=2)
+    
+    # Finish wandb run
+    if use_wandb:
+        # Log final summary metrics
+        wandb.summary['best_val_loss'] = best_val_loss
+        wandb.summary['best_val_acc'] = best_val_acc
+        wandb.summary['final_epoch'] = args.epochs
+        
+        # Save best model as artifact
+        artifact = wandb.Artifact(
+            name=f"text_motion_align_{args.loss_type}",
+            type="model",
+            description=f"Text-Motion Alignment model ({args.loss_type} loss)"
+        )
+        artifact.add_file(str(output_dir / "text_motion_align_best.pth"))
+        wandb.log_artifact(artifact)
+        
+        wandb.finish()
+        print("\n✓ Wandb run finished and model artifact saved")
     
     print("\n" + "="*60)
     print("Training complete!")
