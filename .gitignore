@@ -20,5 +20,6 @@ test_results_rvq/*
 notebook_output/*
 .ruff_cache/*
 uv.lock
+.gradio/*
 
 

@@ -328,7 +328,8 @@ class MaskTransformer(nn.Module):
         motion_ids: torch.Tensor,
         texts: List[str],
         m_lens: torch.Tensor,
-        full_mask_prob: float = 0.15
+        full_mask_prob: float = 0.15,
+        label_smoothing: float = 0.1
     ) -> Tuple[torch.Tensor, torch.Tensor, float]:
         """
         Training forward pass with random masking.
@@ -338,6 +339,7 @@ class MaskTransformer(nn.Module):
             texts: List of text strings
             m_lens: (B,) sequence lengths
             full_mask_prob: Probability of masking ALL tokens (forces text dependence)
+            label_smoothing: Label smoothing factor to prevent overconfidence (0.0-0.2)
             
         Returns:
             loss: Cross-entropy loss
@@ -419,7 +421,8 @@ class MaskTransformer(nn.Module):
             logits_t.reshape(-1, self.num_tokens),
             labels.reshape(-1),
             ignore_index=self.mask_id,
-            reduction='mean'
+            reduction='mean',
+            label_smoothing=label_smoothing
         )
         
         # Get predictions

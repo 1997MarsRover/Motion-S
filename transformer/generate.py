@@ -4,9 +4,10 @@ Generate sign language motion from text using trained MaskTransformer.
 
 This script:
 1. Loads the trained MaskTransformer and RVQ-VAE decoder
-2. Encodes text using CLIP
-3. Generates motion tokens via iterative demasking
-4. Decodes tokens to continuous motion using RVQ-VAE decoder
+2. Optionally loads a trained LengthEstimator for automatic length prediction
+3. Encodes text using CLIP
+4. Generates motion tokens via iterative demasking
+5. Decodes tokens to continuous motion using RVQ-VAE decoder
 
 Motion Length Units:
 - Token length: Number of discrete tokens (after RVQ-VAE downsampling)
@@ -17,9 +18,11 @@ Example:
     40 tokens → 160 frames → 5.3 seconds @ 30fps
 
 Usage:
+    # Auto-estimate length using trained neural predictor (recommended)
     python -m transformer.generate \
         --transformer_path transformer_checkpoints/best_model.pth \
         --vq_path models/rvq_vae_best.pth \
+        --length_estimator_path models/length_estimator_best.pth \
         --text "Hello, how are you?" \
         --output_path generated_motion.npy
         
@@ -28,6 +31,12 @@ Usage:
         --transformer_path transformer_checkpoints/best_model.pth \
         --text "A person waves hello" \
         --motion_frames 120  # 4 seconds @ 30fps
+        
+    # Without length estimator (falls back to word-count heuristic)
+    python -m transformer.generate \
+        --transformer_path transformer_checkpoints/best_model.pth \
+        --text "Hello" \
+        --auto_length
 """
 
 import os
@@ -46,6 +55,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from quantization.encoder_rvq_vae import RVQVAE
 from transformer.mask_transformer import MaskTransformer
 from transformer.residual_transformer import ResidualTransformer
+from transformer.length_estimator import LengthEstimator, load_length_estimator
 
 
 # =============================================================================
@@ -113,6 +123,55 @@ def estimate_motion_length_from_text(
         token_lengths.append(estimated_tokens)
     
     return token_lengths
+
+
+def estimate_motion_length_neural(
+    texts: List[str],
+    length_estimator: LengthEstimator,
+    clip_model,
+    min_tokens: int = 10,
+    max_tokens: int = 200,
+    mode: str = 'sample',
+    temperature: float = 1.0
+) -> List[int]:
+    """
+    Estimate motion length using a trained neural network (MoMask style).
+    
+    This is the RECOMMENDED approach for production use as it learns
+    text-to-length mapping from actual data.
+    
+    Args:
+        texts: List of text prompts
+        length_estimator: Trained LengthEstimator model
+        clip_model: CLIP text encoder (for getting embeddings)
+        min_tokens: Minimum allowed token length
+        max_tokens: Maximum allowed token length
+        mode: Prediction mode
+            - 'sample': Sample from distribution (stochastic, more diverse)
+            - 'argmax': Take most likely length (deterministic)
+            - 'mean': Expected value (deterministic, smoother)
+        temperature: Sampling temperature (only for mode='sample')
+        
+    Returns:
+        List of estimated token lengths
+    """
+    length_estimator.eval()
+    
+    with torch.no_grad():
+        # Get CLIP embeddings
+        clip_emb = clip_model.encode_text(texts)
+        
+        # Predict lengths
+        token_lengths = length_estimator.predict(
+            clip_emb, 
+            mode=mode, 
+            temperature=temperature
+        )
+        
+        # Clamp to valid range
+        token_lengths = token_lengths.clamp(min_tokens, max_tokens)
+        
+    return token_lengths.tolist()
 
 
 def frames_to_tokens(frames: int, downsampling_ratio: int = 4) -> int:
@@ -477,6 +536,8 @@ Examples:
                         help="Path to trained RVQ-VAE checkpoint")
     parser.add_argument("--norm_path", type=str, default="data/motion-s_feats/normalization.npz",
                         help="Path to normalization stats")
+    parser.add_argument("--length_estimator_path", type=str, default=None,
+                        help="Path to trained LengthEstimator checkpoint (for neural length prediction)")
     
     # Generation parameters
     parser.add_argument("--text", type=str, nargs="+", required=True,
@@ -495,6 +556,13 @@ Examples:
     # Legacy support
     parser.add_argument("--motion_length", type=int, default=None,
                         help="[DEPRECATED] Use --motion_tokens instead")
+    
+    # Length estimation parameters (for auto_length)
+    parser.add_argument("--length_mode", type=str, default='sample',
+                        choices=['sample', 'argmax', 'mean'],
+                        help="Length prediction mode: sample (stochastic), argmax (deterministic), mean")
+    parser.add_argument("--length_temperature", type=float, default=1.0,
+                        help="Temperature for stochastic length sampling (only with --length_mode sample)")
     
     # Sampling parameters
     parser.add_argument("--timesteps", type=int, default=10,
@@ -628,6 +696,21 @@ Examples:
     else:
         raise FileNotFoundError(f"Normalization file not found: {args.norm_path}")
     
+    # Load LengthEstimator (optional, for neural length prediction)
+    length_estimator = None
+    length_estimator_config = {}
+    
+    if args.length_estimator_path and os.path.exists(args.length_estimator_path):
+        print(f"\nLoading LengthEstimator from {args.length_estimator_path}...")
+        length_estimator, length_estimator_config = load_length_estimator(
+            args.length_estimator_path, device
+        )
+        print(f"✓ LengthEstimator loaded!")
+        print(f"  Bins: {length_estimator.num_bins} "
+              f"(tokens {length_estimator.min_tokens}-{length_estimator.max_tokens})")
+    elif args.length_estimator_path:
+        warnings.warn(f"LengthEstimator path not found: {args.length_estimator_path}")
+    
     # Parse text prompts
     texts = args.text if isinstance(args.text, list) else [args.text]
     
@@ -657,17 +740,39 @@ Examples:
         motion_lengths = [args.motion_length] * len(texts)
     else:
         # Auto-estimate from text
-        # Use model's full capacity - no artificial cap on length!
-        # The only limit is max_token_len from training (typically 500 = 66 seconds)
         model_max_tokens = train_args.get('max_token_len', 500)
-        print(f"Auto-estimating motion lengths from text (model max: {model_max_tokens} tokens)...")
-        motion_lengths = estimate_motion_length_from_text(
-            texts, 
-            min_tokens=40,  # Minimum 5.3 seconds
-            max_tokens=model_max_tokens,  # Use model's full trained capacity
-            fps=args.fps,
-            downsampling_ratio=downsampling_ratio
-        )
+        
+        if length_estimator is not None:
+            # Use trained neural length predictor (RECOMMENDED)
+            print(f"\n🧠 Using NEURAL length prediction (trained LengthEstimator)")
+            print(f"   Mode: {args.length_mode}, Temperature: {args.length_temperature}")
+            
+            # Get CLIP text encoder from transformer for length estimation
+            clip_model = transformer.text_encoder
+            
+            motion_lengths = estimate_motion_length_neural(
+                texts=texts,
+                length_estimator=length_estimator,
+                clip_model=clip_model,
+                min_tokens=length_estimator.min_tokens,
+                max_tokens=min(length_estimator.max_tokens, model_max_tokens),
+                mode=args.length_mode,
+                temperature=args.length_temperature
+            )
+        else:
+            # Fallback to word-count heuristic
+            print(f"\n⚠️  No LengthEstimator found - using word-count HEURISTIC")
+            print(f"   For better results, train a length estimator:")
+            print(f"   python transformer/train_length_estimator.py \\")
+            print(f"       --motion_dir data/motion-s_feats --metadata_dir dataset")
+            
+            motion_lengths = estimate_motion_length_from_text(
+                texts, 
+                min_tokens=40,  # Minimum 5.3 seconds
+                max_tokens=model_max_tokens,  # Use model's full trained capacity
+                fps=args.fps,
+                downsampling_ratio=downsampling_ratio
+            )
     
     # Print generation info
     print(f"\n{'='*60}")

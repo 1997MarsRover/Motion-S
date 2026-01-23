@@ -60,12 +60,21 @@ class TokenizedMotionDataset(Dataset):
     """
     Dataset of pre-tokenized motion sequences with text captions.
     Returns all RVQ layers (base + residual layers).
+    
+    Text source options:
+        - 'sentence': Natural English sentence only
+        - 'gloss': Sign language gloss only (better motion alignment)
+        - 'both': Concatenated "Sentence: {sentence} Signs: {gloss}" (recommended)
+        - 'random': Randomly sample sentence or gloss each time (data augmentation)
     """
+    
+    # Format template for combined text (matches SignMotionDataset)
+    COMBINED_FORMAT = "Sentence: {sentence} Signs: {gloss}"
     
     def __init__(
         self,
         token_data: dict,
-        text_source: str = 'sentence',
+        text_source: str = 'both',
         max_token_len: int = 80,
         min_token_len: int = 6,
         return_all_layers: bool = True
@@ -77,11 +86,14 @@ class TokenizedMotionDataset(Dataset):
                 'sentence': str,
                 'gloss': str
             }
-            text_source: 'sentence' or 'gloss'
+            text_source: 'sentence', 'gloss', 'both', or 'random'
             max_token_len: Maximum token sequence length
             min_token_len: Minimum token sequence length
             return_all_layers: If True, return all layers; else only base layer
         """
+        if text_source not in ('sentence', 'gloss', 'both', 'random'):
+            raise ValueError(f"text_source must be 'sentence', 'gloss', 'both', or 'random', got '{text_source}'")
+        
         self.text_source = text_source
         self.max_token_len = max_token_len
         self.return_all_layers = return_all_layers
@@ -110,6 +122,7 @@ class TokenizedMotionDataset(Dataset):
                 })
         
         print(f"TokenizedMotionDataset: {len(self.data)} samples (filtered from {len(token_data)})")
+        print(f"  Text source: '{text_source}'")
         if self.return_all_layers and len(self.data) > 0:
             print(f"  Returning all {self.data[0]['num_quantizers']} layers per sample")
         else:
@@ -118,11 +131,31 @@ class TokenizedMotionDataset(Dataset):
     def __len__(self):
         return len(self.data)
     
+    def _get_text(self, item: dict) -> str:
+        """Get text based on text_source setting."""
+        if self.text_source == 'sentence':
+            return item['sentence']
+        elif self.text_source == 'gloss':
+            return item['gloss']
+        elif self.text_source == 'both':
+            return self.COMBINED_FORMAT.format(
+                sentence=item['sentence'],
+                gloss=item['gloss']
+            )
+        elif self.text_source == 'random':
+            # Random augmentation: 50% sentence, 50% gloss
+            if random.random() < 0.5:
+                return item['sentence']
+            else:
+                return item['gloss']
+        else:
+            return item['sentence']
+    
     def __getitem__(self, idx):
         item = self.data[idx]
         
         tokens = item['tokens'].copy()  # (num_quantizers, n)
-        text = item[self.text_source]
+        text = self._get_text(item)
         length = item['length']
         
         # Pad to max length for each layer
@@ -252,7 +285,9 @@ def train_epoch(
     use_amp: bool = False,
     scaler: Optional[GradScaler] = None,
     gradient_accumulation_steps: int = 1,
-    train_residual_only: bool = False
+    train_residual_only: bool = False,
+    full_mask_prob: float = 0.15,
+    label_smoothing: float = 0.1
 ) -> dict:
     """
     Train for one epoch.
@@ -320,7 +355,11 @@ def train_epoch(
         if not train_residual_only:
             # Use AMP if enabled
             with autocast(enabled=use_amp):
-                base_loss, pred_ids, acc = base_model(base_tokens, texts, lengths)
+                base_loss, pred_ids, acc = base_model(
+                    base_tokens, texts, lengths, 
+                    full_mask_prob=full_mask_prob,
+                    label_smoothing=label_smoothing
+                )
                 # Scale loss for gradient accumulation
                 base_loss = base_loss / gradient_accumulation_steps
             
@@ -432,13 +471,16 @@ def train_epoch(
         residual_scheduler.step()
     
     # Compute averages
-    avg_loss = total_loss / num_batches
-    avg_acc = total_acc / num_batches
+    metrics = {}
     
-    metrics = {
-        'loss': avg_loss,
-        'accuracy': avg_acc
-    }
+    if num_batches > 0:
+        avg_loss = total_loss / num_batches
+        avg_acc = total_acc / num_batches
+        metrics['loss'] = avg_loss
+        metrics['accuracy'] = avg_acc
+    else:
+        avg_loss = 0.0
+        avg_acc = 0.0
     
     if num_res_batches > 0:
         avg_res_loss = total_res_loss / num_res_batches
@@ -448,19 +490,21 @@ def train_epoch(
     
     # Log to TensorBoard
     if writer:
-        writer.add_scalar('train/loss', avg_loss, epoch)
-        writer.add_scalar('train/accuracy', avg_acc, epoch)
-        writer.add_scalar('train/lr', base_optimizer.param_groups[0]['lr'], epoch)
+        if num_batches > 0:
+            writer.add_scalar('train/loss', avg_loss, epoch)
+            writer.add_scalar('train/accuracy', avg_acc, epoch)
+            writer.add_scalar('train/lr', base_optimizer.param_groups[0]['lr'], epoch)
         if num_res_batches > 0:
             writer.add_scalar('train/residual_loss', avg_res_loss, epoch)
             writer.add_scalar('train/residual_accuracy', avg_res_acc, epoch)
     
     # Log epoch metrics to wandb
-    log_dict = {
-        'train_loss': avg_loss,
-        'train_acc': avg_acc,
-        'epoch': epoch
-    }
+    log_dict = {'epoch': epoch}
+    if num_batches > 0:
+        log_dict.update({
+            'train_loss': avg_loss,
+            'train_acc': avg_acc,
+        })
     if num_res_batches > 0:
         log_dict.update({
             'train_res_loss': avg_res_loss,
@@ -585,8 +629,12 @@ def validate(
                     print(f"Warning: Motion generation failed for batch {batch_idx}: {e}")
                     continue
     
-    avg_loss = total_loss / num_batches
-    avg_acc = total_acc / num_batches
+    if num_batches > 0:
+        avg_loss = total_loss / num_batches
+        avg_acc = total_acc / num_batches
+    else:
+        avg_loss = 0.0
+        avg_acc = 0.0
     
     metrics = {
         'loss': avg_loss,
@@ -891,6 +939,10 @@ def main():
                         help="Dropout probability")
     parser.add_argument("--cond_drop_prob", type=float, default=0.2,
                         help="Probability of dropping text condition (for CFG)")
+    parser.add_argument("--full_mask_prob", type=float, default=0.15,
+                        help="Probability of masking ALL tokens (forces text dependence)")
+    parser.add_argument("--label_smoothing", type=float, default=0.1,
+                        help="Label smoothing factor to prevent token overconfidence (0.0-0.2)")
     parser.add_argument("--clip_version", type=str, default="ViT-B/32",
                         help="CLIP model version")
     
@@ -909,9 +961,10 @@ def main():
                         help="Fraction of data for training")
     parser.add_argument("--val_split", type=float, default=0.1,
                         help="Fraction of data for validation")
-    parser.add_argument("--text_source", type=str, default="sentence",
-                        choices=["sentence", "gloss"],
-                        help="Text source for conditioning")
+    parser.add_argument("--text_source", type=str, default="both",
+                        choices=["sentence", "gloss", "both", "random"],
+                        help="Text source for conditioning: 'sentence' (natural English), "
+                             "'gloss' (sign grammar), 'both' (concatenated), or 'random' (augmentation)")
     parser.add_argument("--max_token_len", type=int, default=500,
                         help="Maximum token sequence length")
     parser.add_argument("--min_token_len", type=int, default=6,
@@ -1054,7 +1107,7 @@ def main():
     print("Loading RVQ-VAE model...")
     print("="*50)
     
-    vq_checkpoint = torch.load(args.vq_path, map_location=device)
+    vq_checkpoint = torch.load(args.vq_path, map_location=device, weights_only=False)
     
     # Get model config from checkpoint
     vq_config = vq_checkpoint.get('model_config', {})
@@ -1270,7 +1323,7 @@ def main():
     # Load from checkpoint if in residual-only mode
     if args.train_residual_only and args.mask_checkpoint:
         print(f"Loading mask transformer weights from: {args.mask_checkpoint}")
-        mask_ckpt = torch.load(args.mask_checkpoint, map_location=device)
+        mask_ckpt = torch.load(args.mask_checkpoint, map_location=device, weights_only=False)
         model.load_state_dict(mask_ckpt['model_state_dict'])
         print("Mask transformer loaded successfully!")
         # Freeze mask transformer
@@ -1408,7 +1461,8 @@ def main():
         
         # Load alignment model if provided (enables meaningful R-Precision/Matching metrics)
         if args.alignment_model_path and os.path.exists(args.alignment_model_path):
-            evaluator.load_alignment_model(args.alignment_model_path)
+            # Pass the already-loaded VQ model to avoid loading it twice
+            evaluator.load_alignment_model(args.alignment_model_path, rvq_vae=vq_model_for_training)
         else:
             print("\n⚠️  No alignment model provided or found.")
             print("   R-Precision and Matching Score metrics will be unreliable.")
@@ -1465,7 +1519,9 @@ def main():
             use_amp=args.use_amp,
             scaler=scaler,
             gradient_accumulation_steps=args.gradient_accumulation_steps,
-            train_residual_only=args.train_residual_only
+            train_residual_only=args.train_residual_only,
+            full_mask_prob=args.full_mask_prob,
+            label_smoothing=args.label_smoothing
         )
         
         # Validate

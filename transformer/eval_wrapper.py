@@ -391,10 +391,14 @@ class EvaluationWrapper:
             
             self.alignment_model = TextMotionAlignmentModel(
                 rvq_vae=rvq_vae,
-                hidden_dim=config.get('hidden_dim', 512),
-                shared_dim=config.get('shared_dim', 256),
-                temperature=config.get('temperature', 0.1),
-                neg_filter_threshold=config.get('neg_filter_threshold', 0.8),
+                hidden_dim=config.get('hidden_dim', 1024),
+                bottleneck_dim=config.get('bottleneck_dim', 512),
+                shared_dim=config.get('shared_dim', 512),
+                dropout=config.get('dropout', 0.1),
+                margin=config.get('margin', 3.0),
+                temperature=config.get('temperature', 0.07),
+                learnable_temp=False,  # Always fixed for evaluation
+                loss_type=config.get('loss_type', 'infonce'),
                 freeze_rvq=True,
                 device=self.device
             )
@@ -434,7 +438,12 @@ class EvaluationWrapper:
         
         print(f"✓ Loaded alignment model from {path}")
         print(f"  - Motion dim: {motion_dim}")
+        print(f"  - Hidden dim: {config.get('hidden_dim', 1024)}")
+        print(f"  - Bottleneck dim: {config.get('bottleneck_dim', 512)}")
         print(f"  - Shared dim: {self.shared_dim}")
+        print(f"  - Dropout: {config.get('dropout', 0.1)}")
+        print(f"  - Loss type: {config.get('loss_type', 'infonce')}")
+        print(f"  - Temperature: {config.get('temperature', 0.07)}")
         if 'val_acc' in checkpoint:
             print(f"  - Validation accuracy: {checkpoint['val_acc']:.2%}")
         if 'text_source' in config:
@@ -580,28 +589,66 @@ class EvaluationWrapper:
         self,
         motion_features: np.ndarray,
         text_features: np.ndarray,
-        top_k: int = 3
+        top_k: int = 3,
+        batch_size: int = 32
     ) -> Tuple[float, float, float]:
         """
-        Compute R-Precision metrics.
+        Compute R-Precision metrics using batch-wise evaluation (MoMask standard).
+        
+        For each batch of 32 samples, we check if the correct motion is in the
+        top-k matches for each text. This gives comparable results to MoMask paper.
+        
+        Random chance baseline: Top-1 ≈ 3.1% (1/32), Top-3 ≈ 9.4% (3/32)
         
         Args:
             motion_features: (N, D) motion features in shared space
             text_features: (N, D) text features in shared space
             top_k: Maximum k for R-Precision
+            batch_size: Batch size for evaluation (default 32, MoMask standard)
         
         Returns:
             Tuple of (top1, top2, top3) precision scores (Higher ↑ better)
         """
-        r_precision = calculate_R_precision(
-            text_features, motion_features, 
-            top_k=top_k, sum_all=True
-        )
-        
         num_samples = motion_features.shape[0]
-        top1 = float(r_precision[0] / num_samples) if top_k >= 1 else 0.0
-        top2 = float(r_precision[1] / num_samples) if top_k >= 2 else 0.0
-        top3 = float(r_precision[2] / num_samples) if top_k >= 3 else 0.0
+        
+        if num_samples == 0:
+            return 0.0, 0.0, 0.0
+        
+        # Shuffle indices for random batching
+        indices = np.arange(num_samples)
+        np.random.shuffle(indices)
+        
+        # Accumulate results across batches
+        total_top1 = 0
+        total_top2 = 0
+        total_top3 = 0
+        total_count = 0
+        
+        # Process in batches of 32 (MoMask standard)
+        for i in range(0, num_samples - batch_size + 1, batch_size):
+            batch_idx = indices[i:i + batch_size]
+            
+            batch_text = text_features[batch_idx]
+            batch_motion = motion_features[batch_idx]
+            
+            # Compute R-Precision for this batch
+            r_precision = calculate_R_precision(
+                batch_text, batch_motion, 
+                top_k=top_k, sum_all=True
+            )
+            
+            total_top1 += r_precision[0] if top_k >= 1 else 0
+            total_top2 += r_precision[1] if top_k >= 2 else 0
+            total_top3 += r_precision[2] if top_k >= 3 else 0
+            total_count += batch_size
+        
+        # Compute averages
+        if total_count == 0:
+            return 0.0, 0.0, 0.0
+        
+        top1 = float(total_top1 / total_count)
+        top2 = float(total_top2 / total_count)
+        top3 = float(total_top3 / total_count)
         
         return top1, top2, top3
     

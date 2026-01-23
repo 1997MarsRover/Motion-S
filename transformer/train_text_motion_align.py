@@ -127,26 +127,30 @@ class InfoNCELoss(nn.Module):
     
     Uses L2 normalization + cosine similarity for stability.
     """
-    def __init__(self, temperature: float = 0.07, learnable_temp: bool = True):
+    def __init__(self, temperature: float = 0.07, learnable_temp: bool = False):
         """
         Args:
-            temperature: Initial temperature for softmax scaling
-            learnable_temp: Whether to learn the temperature (like CLIP)
+            temperature: Temperature for softmax scaling (default 0.07, CLIP-style)
+            learnable_temp: Whether to learn the temperature. 
+                           Default False - learnable temp often gets gamed by optimizer.
         """
         super().__init__()
         
         if learnable_temp:
-            # CLIP-style learnable temperature (log scale for stability)
+            # Learnable temperature (log scale for stability)
+            # Clamped tightly to prevent gaming the loss
             self.log_temp = nn.Parameter(torch.log(torch.tensor(1.0 / temperature)))
         else:
+            # Fixed temperature (recommended for stable training)
             self.register_buffer('log_temp', torch.log(torch.tensor(1.0 / temperature)))
         
         self.learnable_temp = learnable_temp
     
     @property
     def temperature(self) -> torch.Tensor:
-        """Get temperature value (clamped for stability)."""
-        return torch.exp(self.log_temp.clamp(-4.6, 4.6))  # ~[0.01, 100]
+        """Get temperature value (clamped tightly to prevent loss gaming)."""
+        # Clamp to [0.01, 0.5] - prevents optimizer from gaming the loss
+        return torch.exp(self.log_temp.clamp(-4.6, -0.7))  # ~[0.01, 0.5]
     
     def forward(
         self,
@@ -252,8 +256,11 @@ class TextMotionAlignmentModel(nn.Module):
         clip_dim: int = 512,
         shared_dim: int = 512,
         hidden_dim: int = 1024,
+        bottleneck_dim: int = 512,
+        dropout: float = 0.1,
         margin: float = 3.0,
         temperature: float = 0.07,
+        learnable_temp: bool = False,
         loss_type: str = 'infonce',
         freeze_rvq: bool = True,
         device: str = 'cuda'
@@ -264,8 +271,11 @@ class TextMotionAlignmentModel(nn.Module):
             clip_dim: CLIP embedding dimension (512 for ViT-B/32)
             shared_dim: Shared embedding space dimension (T2M uses 512)
             hidden_dim: Hidden dimension for projectors (T2M uses 1024)
+            bottleneck_dim: Bottleneck dimension for deeper projector (default 512)
+            dropout: Dropout rate for projection heads (default 0.1)
             margin: Margin for contrastive loss (T2M style, default 3.0)
             temperature: Temperature for InfoNCE loss (CLIP style, default 0.07)
+            learnable_temp: Whether to learn temperature (default False, prevents loss gaming)
             loss_type: 'margin' for T2M-style or 'infonce' for CLIP-style
             freeze_rvq: Whether to freeze RVQ-VAE encoder
             device: Device to use
@@ -277,6 +287,7 @@ class TextMotionAlignmentModel(nn.Module):
         self.temperature = temperature
         self.loss_type = loss_type
         self.shared_dim = shared_dim
+        self.dropout = dropout
         
         # === Use existing RVQ-VAE encoder ===
         self.rvq_vae = rvq_vae
@@ -290,21 +301,32 @@ class TextMotionAlignmentModel(nn.Module):
         self.freeze_rvq = freeze_rvq
         
         # === Motion projection (from RVQ latent to shared space) ===
-        # T2M style: Linear → LayerNorm → LeakyReLU → Linear
+        # Deeper bottleneck: Linear → LN → LeakyReLU → Dropout → Linear → LN → LeakyReLU → Dropout → Linear
+        # This prevents reliance on "easy" neurons and improves discrimination between similar motions
         self.motion_projector = nn.Sequential(
             nn.Linear(self.rvq_latent_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Linear(hidden_dim, shared_dim)
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, bottleneck_dim),
+            nn.LayerNorm(bottleneck_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(bottleneck_dim, shared_dim)
         )
         
         # === Text projection (from CLIP to shared space) ===
-        # T2M style: Linear → LayerNorm → LeakyReLU → Linear
+        # Deeper bottleneck: Linear → LN → LeakyReLU → Dropout → Linear → LN → LeakyReLU → Dropout → Linear
         self.text_projector = nn.Sequential(
             nn.Linear(clip_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.LeakyReLU(0.2, inplace=True),
-            nn.Linear(hidden_dim, shared_dim)
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, bottleneck_dim),
+            nn.LayerNorm(bottleneck_dim),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(bottleneck_dim, shared_dim)
         )
         
         # === CLIP text encoder (frozen) - kept for sign language ===
@@ -320,7 +342,8 @@ class TextMotionAlignmentModel(nn.Module):
             self.infonce_loss = None
         elif loss_type == 'infonce':
             self.contrastive_loss = None
-            self.infonce_loss = InfoNCELoss(temperature=temperature, learnable_temp=True)
+            # Fixed temperature by default prevents optimizer from gaming the loss
+            self.infonce_loss = InfoNCELoss(temperature=temperature, learnable_temp=learnable_temp)
         else:
             raise ValueError(f"Unknown loss_type: {loss_type}. Use 'margin' or 'infonce'")
         
@@ -684,8 +707,12 @@ def main():
     # Model
     parser.add_argument("--hidden_dim", type=int, default=1024,
                         help="Hidden dimension for projectors (T2M uses 1024)")
+    parser.add_argument("--bottleneck_dim", type=int, default=512,
+                        help="Bottleneck dimension for deeper projector (default 512)")
     parser.add_argument("--shared_dim", type=int, default=512,
                         help="Shared embedding dimension (T2M uses 512)")
+    parser.add_argument("--dropout", type=float, default=0.1,
+                        help="Dropout rate for projection heads (default 0.1)")
     parser.add_argument("--loss_type", type=str, default="infonce",
                         choices=["margin", "infonce"],
                         help="Loss type: 'margin' (T2M-style) or 'infonce' (CLIP-style, recommended)")
@@ -693,6 +720,8 @@ def main():
                         help="Margin for contrastive loss (only for loss_type='margin')")
     parser.add_argument("--temperature", type=float, default=0.07,
                         help="Temperature for InfoNCE loss (only for loss_type='infonce')")
+    parser.add_argument("--learnable_temp", action="store_true", default=False,
+                        help="Make temperature learnable (not recommended, can game the loss)")
     
     # Training
     parser.add_argument("--epochs", type=int, default=100,
@@ -713,8 +742,6 @@ def main():
     # Output
     parser.add_argument("--output_dir", type=str, default="models",
                         help="Output directory for checkpoints")
-    parser.add_argument("--save_every", type=int, default=10,
-                        help="Save checkpoint every N epochs")
     
     # Other
     parser.add_argument("--device", type=str, default="cuda",
@@ -909,9 +936,12 @@ def main():
         rvq_vae=rvq_vae,
         clip_dim=512,
         hidden_dim=args.hidden_dim,
+        bottleneck_dim=args.bottleneck_dim,
         shared_dim=shared_dim,
+        dropout=args.dropout,
         margin=args.margin,
         temperature=args.temperature,
+        learnable_temp=args.learnable_temp,
         loss_type=args.loss_type,
         freeze_rvq=args.freeze_rvq,
         device=device
@@ -930,10 +960,13 @@ def main():
     print(f"  Loss type: {args.loss_type}")
     print(f"  Shared dim: {shared_dim}")
     print(f"  Hidden dim: {args.hidden_dim}")
+    print(f"  Bottleneck dim: {args.bottleneck_dim}")
+    print(f"  Dropout: {args.dropout}")
     if args.loss_type == 'margin':
         print(f"  Margin: {args.margin} (T2M-style)")
     else:
-        print(f"  Temperature: {args.temperature} (learnable)")
+        temp_type = "learnable" if args.learnable_temp else "fixed"
+        print(f"  Temperature: {args.temperature} ({temp_type})")
         print(f"  Negative pairs per batch: {args.batch_size} × {args.batch_size - 1} = {args.batch_size * (args.batch_size - 1)}")
     print(f"  Freeze RVQ: {args.freeze_rvq}")
     print(f"  Text source: {args.text_source}")
@@ -963,7 +996,9 @@ def main():
                 "motion_dim": motion_dim,
                 "rvq_latent_dim": rvq_latent_dim,
                 "hidden_dim": args.hidden_dim,
+                "bottleneck_dim": args.bottleneck_dim,
                 "shared_dim": shared_dim,
+                "dropout": args.dropout,
                 "loss_type": args.loss_type,
                 "margin": args.margin,
                 "temperature": args.temperature,
@@ -1102,7 +1137,9 @@ def main():
                     'motion_dim': motion_dim,
                     'rvq_latent_dim': rvq_latent_dim,
                     'hidden_dim': args.hidden_dim,
+                    'bottleneck_dim': args.bottleneck_dim,
                     'shared_dim': shared_dim,
+                    'dropout': args.dropout,
                     'loss_type': args.loss_type,
                     'margin': args.margin,
                     'temperature': args.temperature,
@@ -1112,30 +1149,6 @@ def main():
                 }
             }, save_path)
             print(f"  ✓ Saved best model (val_loss: {val_loss:.4f}, acc: {val_acc:.2%})")
-        
-        # Save periodic checkpoint
-        if epoch % args.save_every == 0:
-            save_path = output_dir / f"text_motion_align_epoch{epoch}.pth"
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'scheduler_state_dict': scheduler.state_dict(),
-                'val_loss': val_loss,
-                'val_acc': val_acc,
-                'config': {
-                    'motion_dim': motion_dim,
-                    'rvq_latent_dim': rvq_latent_dim,
-                    'hidden_dim': args.hidden_dim,
-                    'shared_dim': shared_dim,
-                    'loss_type': args.loss_type,
-                    'margin': args.margin,
-                    'temperature': args.temperature,
-                    'freeze_rvq': args.freeze_rvq,
-                    'text_source': args.text_source,
-                    'vq_path': args.vq_path
-                }
-            }, save_path)
     
     # Save final model
     save_path = output_dir / "text_motion_align_final.pth"
@@ -1146,7 +1159,9 @@ def main():
             'motion_dim': motion_dim,
             'rvq_latent_dim': rvq_latent_dim,
             'hidden_dim': args.hidden_dim,
+            'bottleneck_dim': args.bottleneck_dim,
             'shared_dim': shared_dim,
+            'dropout': args.dropout,
             'loss_type': args.loss_type,
             'margin': args.margin,
             'temperature': args.temperature,
