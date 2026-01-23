@@ -16,7 +16,7 @@ Usage:
         --epochs 100
     
     # Inference
-    from transformer.length_estimator import LengthEstimator, load_length_estimator
+    from mogen.length_estimator import LengthEstimator, load_length_estimator
     estimator = load_length_estimator("models/length_estimator_best.pth", device)
     token_lengths = estimator.estimate_lengths(texts, clip_model)
 """

@@ -1,0 +1,56 @@
+{
+    "_description": "RVQ-VAE (Residual Vector Quantization VAE) configuration",
+    "_reference": "Based on MoMask paper: hierarchical quantization with V+1 layers",
+    
+    "model": {
+        "latent_dim": 256,
+        "hidden_dim": 512,
+        "num_layers": 4,
+        "downsampling_ratio": 4,
+        "num_quantizers": 6,
+        "num_embeddings": 512,
+        "commitment_cost": 1.0,
+        "decay": 0.99,
+        "quantization_dropout": 0.2
+    },
+    
+    "training": {
+        "batch_size": 32,
+        "epochs": 100,
+        "learning_rate": 2e-4,
+        "weight_decay": 0.0,
+        "max_seq_length": 200,
+        "gradient_accumulation_steps": 1,
+        "gradient_clip_norm": 1.0,
+        "warm_up_iter": 1000
+    },
+    
+    "loss": {
+        "beta": 1.0,
+        "lambda_global": 1.0,
+        "lambda_commit": 0.02,
+        "lambda_vel": 0.5,
+        "use_smooth_l1": true,
+        "use_sequence_masking": true
+    },
+    
+    "scheduler": {
+        "type": "cosine",
+        "lr_milestones": [50, 80],
+        "lr_gamma": 0.1
+    },
+    
+    "ema": {
+        "use_ema": true,
+        "ema_decay": 0.999
+    },
+    
+    "mixed_precision": {
+        "enabled": true,
+        "dtype": "float16"
+    },
+    
+    "eval": {
+        "interval": 5
+    }
+}

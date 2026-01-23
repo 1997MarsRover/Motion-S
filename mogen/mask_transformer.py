@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Masked Transformer for Sign Language Motion Generation.
+Masked Transformer with CROSS-ATTENTION for Sign Language Motion Generation.
 Based on MoMask paper: Generative Masked Modeling of 3D Human Motions.
 
-This transformer learns to predict masked motion tokens conditioned on text.
-Uses BERT-style masked language modeling with cosine noise schedule.
+Architecture per layer:
+    Self-Attention (motion → motion) → Cross-Attention (motion → text) → FFN
+
+This architecture forces the model to attend to text via dedicated cross-attention
+layers, preventing the "text conditioning collapse" that occurs with concatenation.
 """
 
 import math
@@ -13,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from typing import Optional, Tuple, List
-from transformer.text_encoder import CLIPTextEncoder, TextProjector
+from mogen.text_encoder import CLIPTextEncoder, TextProjector
 
 
 def cosine_schedule(t: torch.Tensor) -> torch.Tensor:
@@ -30,9 +33,7 @@ def uniform(shape, device):
 
 
 def top_k(logits: torch.Tensor, thres: float = 0.9, dim: int = -1) -> torch.Tensor:
-    """
-    Filter logits to keep only top-k values.
-    """
+    """Filter logits to keep only top-k values."""
     k = max(1, int((1 - thres) * logits.shape[dim]))
     val, ind = logits.topk(k, dim=dim)
     probs = torch.full_like(logits, float('-inf'))
@@ -41,9 +42,7 @@ def top_k(logits: torch.Tensor, thres: float = 0.9, dim: int = -1) -> torch.Tens
 
 
 def gumbel_sample(logits: torch.Tensor, temperature: float = 1.0, dim: int = -1) -> torch.Tensor:
-    """
-    Gumbel-softmax sampling.
-    """
+    """Gumbel-softmax sampling."""
     return ((logits / max(temperature, 1e-10)) + gumbel_noise(logits)).argmax(dim=dim)
 
 
@@ -70,9 +69,7 @@ def lengths_to_mask(lengths: torch.Tensor, max_len: int) -> torch.Tensor:
 
 
 class PositionalEncoding(nn.Module):
-    """
-    Sinusoidal positional encoding.
-    """
+    """Sinusoidal positional encoding."""
     
     def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 1000):
         super().__init__()
@@ -94,6 +91,95 @@ class PositionalEncoding(nn.Module):
         """
         x = x + self.pe[:x.shape[0], :]
         return self.dropout(x)
+
+
+class CrossAttentionBlock(nn.Module):
+    """
+    Transformer block with Self-Attention + Cross-Attention.
+    
+    Architecture:
+        1. Self-Attention: motion tokens attend to motion tokens
+        2. Cross-Attention: motion tokens attend to text tokens (FORCED!)
+        3. FFN: feedforward transformation
+        
+    This ensures text conditioning cannot be ignored - the model MUST look at text.
+    """
+    
+    def __init__(
+        self,
+        d_model: int,
+        nhead: int,
+        dim_feedforward: int = 2048,
+        dropout: float = 0.1,
+        activation: str = 'gelu'
+    ):
+        super().__init__()
+        
+        # Self-attention (motion → motion) with pre-norm
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=False)
+        self.self_attn_norm = nn.LayerNorm(d_model)
+        self.self_attn_dropout = nn.Dropout(dropout)
+        
+        # Cross-attention (motion → text) with pre-norm
+        self.cross_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=False)
+        self.cross_attn_norm = nn.LayerNorm(d_model)
+        self.cross_attn_dropout = nn.Dropout(dropout)
+        
+        # FFN with pre-norm
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward),
+            nn.GELU() if activation == 'gelu' else nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_feedforward, d_model),
+            nn.Dropout(dropout)
+        )
+        self.ffn_norm = nn.LayerNorm(d_model)
+    
+    def forward(
+        self,
+        motion: torch.Tensor,
+        text: torch.Tensor,
+        motion_key_padding_mask: Optional[torch.Tensor] = None,
+        text_key_padding_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Args:
+            motion: (seq_len, B, d_model) motion token embeddings
+            text: (text_len, B, d_model) text token embeddings
+            motion_key_padding_mask: (B, seq_len) True = padding position
+            text_key_padding_mask: (B, text_len) True = padding position
+            
+        Returns:
+            motion: (seq_len, B, d_model) updated motion embeddings
+        """
+        # 1. Self-attention: motion attends to motion
+        residual = motion
+        motion_norm = self.self_attn_norm(motion)
+        self_attn_out, _ = self.self_attn(
+            query=motion_norm,
+            key=motion_norm,
+            value=motion_norm,
+            key_padding_mask=motion_key_padding_mask
+        )
+        motion = residual + self.self_attn_dropout(self_attn_out)
+        
+        # 2. Cross-attention: motion attends to text (CRITICAL for conditioning!)
+        residual = motion
+        motion_norm = self.cross_attn_norm(motion)
+        cross_attn_out, _ = self.cross_attn(
+            query=motion_norm,  # Motion queries
+            key=text,           # Text keys
+            value=text,         # Text values
+            key_padding_mask=text_key_padding_mask
+        )
+        motion = residual + self.cross_attn_dropout(cross_attn_out)
+        
+        # 3. FFN
+        residual = motion
+        motion_norm = self.ffn_norm(motion)
+        motion = residual + self.ffn(motion_norm)
+        
+        return motion
 
 
 class InputProcess(nn.Module):
@@ -141,10 +227,18 @@ class OutputProcess(nn.Module):
 
 class MaskTransformer(nn.Module):
     """
-    Masked Transformer for motion generation (MoMask-style).
+    Masked Transformer with Cross-Attention for motion generation (MoMask-style).
     
     Takes motion tokens (from RVQ-VAE) and text conditioning,
     learns to predict masked tokens using BERT-style masking.
+    
+    Key Architecture Feature:
+        Uses CROSS-ATTENTION for text conditioning instead of concatenation.
+        This forces the model to attend to text in every layer, preventing
+        the common failure mode where the model ignores text.
+    
+    Architecture per layer:
+        Self-Attention(motion) → Cross-Attention(motion→text) → FFN
     """
     
     def __init__(
@@ -196,29 +290,33 @@ class MaskTransformer(nn.Module):
         self.input_process = InputProcess(code_dim, latent_dim)
         self.output_process = OutputProcess(latent_dim, num_tokens)
         
-        # Positional encoding
+        # Positional encoding for motion tokens
         self.pos_encoder = PositionalEncoding(latent_dim, dropout, max_seq_len)
         
-        # Text encoder (CLIP)
+        # Text encoder (CLIP) - frozen
         self.text_encoder = CLIPTextEncoder(
             clip_version=clip_version,
             device=device,
             freeze=True
         )
         
-        # Text projection
+        # Text projection to match latent_dim
         self.text_proj = TextProjector(clip_dim, latent_dim, dropout)
         
-        # Transformer encoder (in-context conditioning)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=latent_dim,
-            nhead=num_heads,
-            dim_feedforward=ff_size,
-            dropout=dropout,
-            activation='gelu',
-            batch_first=False
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        # Cross-attention transformer layers
+        self.layers = nn.ModuleList([
+            CrossAttentionBlock(
+                d_model=latent_dim,
+                nhead=num_heads,
+                dim_feedforward=ff_size,
+                dropout=dropout,
+                activation='gelu'
+            )
+            for _ in range(num_layers)
+        ])
+        
+        # Final layer norm
+        self.final_norm = nn.LayerNorm(latent_dim)
         
         # Noise schedule for masking
         self.noise_schedule = cosine_schedule
@@ -226,10 +324,11 @@ class MaskTransformer(nn.Module):
         # Initialize weights
         self.apply(self._init_weights)
         
-        print(f"MaskTransformer initialized:")
+        print(f"MaskTransformer (Cross-Attention) initialized:")
         print(f"  - Vocab size: {num_tokens} (+2 special tokens)")
         print(f"  - Latent dim: {latent_dim}")
         print(f"  - Layers: {num_layers}, Heads: {num_heads}")
+        print(f"  - Architecture: Self-Attn → Cross-Attn → FFN (per layer)")
         print(f"  - Condition drop prob: {cond_drop_prob}")
     
     def _init_weights(self, module):
@@ -265,9 +364,9 @@ class MaskTransformer(nn.Module):
         
         Returns:
             cond_emb: (B, seq_len, latent_dim) projected text embeddings
-            cond_mask: (B, seq_len) attention mask
+            cond_mask: (B, seq_len) attention mask (1 = valid, 0 = padding)
         """
-        # Get token-level embeddings
+        # Get token-level embeddings from CLIP
         text_emb, text_mask = self.text_encoder.encode_text_tokens(texts)
         
         # Project to latent dimension
@@ -283,7 +382,7 @@ class MaskTransformer(nn.Module):
         motion_padding_mask: torch.Tensor
     ) -> torch.Tensor:
         """
-        Forward pass through transformer.
+        Forward pass through cross-attention transformer.
         
         Args:
             motion_ids: (B, seq_len) motion token IDs
@@ -295,31 +394,32 @@ class MaskTransformer(nn.Module):
             logits: (B, num_tokens, seq_len)
         """
         B, seq_len = motion_ids.shape
-        text_len = cond_emb.shape[1]
         
         # Embed motion tokens
         x = self.token_emb(motion_ids)  # (B, seq_len, code_dim)
         x = self.input_process(x)  # (seq_len, B, latent_dim)
         
-        # Prepare text condition
-        cond = cond_emb.permute(1, 0, 2)  # (text_len, B, latent_dim)
+        # Add positional encoding to motion
+        x = self.pos_encoder(x)
         
-        # Add positional encoding
-        # Combined positional encoding to avoid collision between text and motion
-        xseq = torch.cat([cond, x], dim=0)  # (text_len + seq_len, B, latent_dim)
-        xseq = self.pos_encoder(xseq)
+        # Prepare text for cross-attention (seq_first format)
+        # Note: CLIP embeddings already contain positional information
+        text = cond_emb.permute(1, 0, 2)  # (text_len, B, latent_dim)
         
-        # Create combined padding mask
-        padding_mask = torch.cat([cond_padding_mask, motion_padding_mask], dim=1)  # (B, text_len + seq_len)
+        # Apply cross-attention layers
+        for layer in self.layers:
+            x = layer(
+                motion=x,
+                text=text,
+                motion_key_padding_mask=motion_padding_mask,
+                text_key_padding_mask=cond_padding_mask
+            )
         
-        # Transformer forward
-        output = self.transformer(xseq, src_key_padding_mask=padding_mask)
-        
-        # Take only motion part
-        output = output[text_len:]  # (seq_len, B, latent_dim)
+        # Final normalization
+        x = self.final_norm(x)
         
         # Project to logits
-        logits = self.output_process(output)  # (B, num_tokens, seq_len)
+        logits = self.output_process(x)  # (B, num_tokens, seq_len)
         
         return logits
     
@@ -362,7 +462,7 @@ class MaskTransformer(nn.Module):
         
         cond_padding_mask = (cond_att_mask == 0)  # True = padding
         
-        # Apply condition dropout
+        # Apply condition dropout (for CFG training)
         cond_emb = self.mask_cond(cond_emb)
         
         # Random masking with cosine schedule
@@ -370,7 +470,7 @@ class MaskTransformer(nn.Module):
         rand_mask_probs = self.noise_schedule(rand_time)  # (B,)
         num_tokens_to_mask = (seq_len * rand_mask_probs).round().clamp(min=1)
         
-        # CRITICAL FIX: With some probability, mask ALL tokens
+        # CRITICAL: With some probability, mask ALL tokens
         # This forces the model to rely on text conditioning rather than motion context
         full_mask_samples = torch.bernoulli(
             torch.full((B,), full_mask_prob, device=device)
@@ -414,7 +514,6 @@ class MaskTransformer(nn.Module):
         logits = self.forward_transformer(x_ids, cond_emb, cond_padding_mask, padding_mask)
         
         # Compute loss only on masked positions
-        # logits: (B, num_tokens, seq_len) -> transpose to (B, seq_len, num_tokens) for cross_entropy
         logits_t = logits.permute(0, 2, 1).contiguous()  # (B, seq_len, num_tokens)
         
         loss = F.cross_entropy(
@@ -601,4 +700,3 @@ if __name__ == "__main__":
     print(f"\nTest generation:")
     print(f"  Generated IDs shape: {gen_ids.shape}")
     print(f"  Sample IDs: {gen_ids[0, :10]}")
-

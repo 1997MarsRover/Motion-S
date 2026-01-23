@@ -9,7 +9,7 @@ Quick reference for all major functions and classes in the competition codebase.
 ### `process_bvh_motion`
 
 ```python
-from tools.motion_process import process_bvh_motion
+from utils.motion_process import process_bvh_motion
 
 features = process_bvh_motion(
     filepath="path/to/motion.bvh",  # Path to BVH file
@@ -26,7 +26,7 @@ features = process_bvh_motion(
 ### `batch_process_stitched_bvh`
 
 ```python
-from tools.motion_process import batch_process_stitched_bvh
+from utils.motion_process import batch_process_bvh
 
 batch_process_stitched_bvh(
     src_root="dataset",              # Source directory with sentence folders

@@ -9,7 +9,7 @@ This follows MoMask's approach where length prediction is treated as
 a classification task over discrete bins.
 
 Usage:
-    python transformer/train_length_estimator.py \
+    python -m mogen.train_length \
         --motion_dir data/motion-s_feats \
         --metadata_dir dataset \
         --epochs 100 \
@@ -39,8 +39,8 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, MultiStepLR
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from transformer.length_estimator import LengthEstimator
-from transformer.text_encoder import CLIPTextEncoder
+from mogen.length_estimator import LengthEstimator
+from mogen.text_encoder import CLIPTextEncoder
 
 
 def parse_metadata(metadata_path: str) -> dict:

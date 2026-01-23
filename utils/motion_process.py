@@ -21,7 +21,7 @@ Preprocessing Steps:
 5. Root rotation normalization (all poses face Z+)
 6. Foot contact detection based on velocity and height
 
-Uses custom Skeleton and quaternion utilities from tools/ directory.
+Uses custom Skeleton and quaternion utilities from utils/ directory.
 """
 
 import numpy as np
@@ -35,9 +35,9 @@ from scipy.interpolate import interp1d
 from tqdm import tqdm
 import logging
 
-# Simple imports
-from quaternion import *
-from skeleton import Skeleton
+# Import from utils package
+from utils.quaternion import *
+from utils.skeleton import Skeleton
 
 
 # Import pymotion for BVH loading

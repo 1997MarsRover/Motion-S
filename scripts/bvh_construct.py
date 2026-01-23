@@ -16,7 +16,7 @@ def construct_bvh_files():
     project_root = script_dir.parent
     
     # Paths
-    hierarchy_file = script_dir / "hierarchy.txt"
+    hierarchy_file = project_root / "utils" / "hierarchy.txt"
     motion_dir = project_root / "motion-s"
     
     # Check if hierarchy file exists

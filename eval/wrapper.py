@@ -13,7 +13,7 @@ Based on MoMask evaluation approach.
 
 IMPORTANT: For meaningful R-Precision and Matching Score metrics, you must
 train a text-motion alignment model first using:
-    python transformer/train_text_motion_align.py
+    python -m eval.train_evaluator
 
 Then load it in this wrapper using:
     evaluator = EvaluationWrapper(motion_dim=668, ...)
@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from scipy import linalg
 from pathlib import Path
 
-from transformer.evaluation_metrics import (
+from eval.metrics import (
     calculate_activation_statistics,
     calculate_frechet_distance,
     calculate_R_precision,
@@ -356,7 +356,7 @@ class EvaluationWrapper:
     def _ensure_text_encoder(self):
         """Lazy initialization of text encoder."""
         if self.text_encoder is None:
-            from transformer.text_encoder import CLIPTextEncoder
+            from mogen.text_encoder import CLIPTextEncoder
             self.text_encoder = CLIPTextEncoder(
                 clip_version="ViT-B/32",
                 device=self.device,
@@ -368,13 +368,13 @@ class EvaluationWrapper:
         Load a trained text-motion alignment model.
         
         This enables meaningful R-Precision and Matching Score metrics.
-        Train the model using: python transformer/train_text_motion_align.py
+        Train the model using: python -m eval.train_evaluator
         
         Args:
             path: Path to trained alignment model checkpoint
             rvq_vae: Optional pre-loaded RVQ-VAE model. If None, will load from config.
         """
-        from transformer.train_text_motion_align import TextMotionAlignmentModel
+        from eval.train_evaluator import TextMotionAlignmentModel
         from quantization.encoder_rvq_vae import load_rvq_vae
         
         checkpoint = torch.load(path, map_location=self.device)
@@ -417,7 +417,7 @@ class EvaluationWrapper:
             print("provides much better text-motion alignment.")
             print("")
             print("Please retrain the alignment model:")
-            print("  python transformer/train_text_motion_align.py \\")
+            print("  python -m eval.train_evaluator \\")
             print("      --motion_dir data/motion-s_feats \\")
             print("      --metadata_dir dataset \\")
             print("      --vq_path models/rvq_vae_best.pth \\")
@@ -775,7 +775,7 @@ class EvaluationWrapper:
         else:
             # Fall back to untrained projections (WARNING: metrics will be meaningless!)
             print("  WARNING: No alignment model loaded! R-Precision & Matching Score will be MEANINGLESS.")
-            print("  Train an alignment model: python transformer/train_text_motion_align.py")
+            print("  Train an alignment model: python -m eval.train_evaluator")
             print("  Then load it: evaluator.load_alignment_model('path/to/model.pth')")
             
             # Encode texts via CLIP

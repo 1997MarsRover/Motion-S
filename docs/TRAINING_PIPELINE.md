@@ -86,7 +86,7 @@ The text-to-motion generation system follows a **two-stage approach** inspired b
 
 ### Overview
 
-Before training any models, raw BVH motion capture files must be converted into **learnable motion features**. This is handled by `tools/motion_process.py`.
+Before training any models, raw BVH motion capture files must be converted into **learnable motion features**. This is handled by `utils/motion_process.py`.
 
 ```
 Raw BVH Files                    Motion Features
@@ -188,7 +188,7 @@ data/motion-s_feats/
 ### Python API
 
 ```python
-from tools.motion_process import process_bvh_motion, batch_process_stitched_bvh
+from utils.motion_process import process_bvh_motion, batch_process_bvh
 
 # Process single file
 features = process_bvh_motion(

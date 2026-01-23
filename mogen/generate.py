@@ -19,7 +19,7 @@ Example:
 
 Usage:
     # Auto-estimate length using trained neural predictor (recommended)
-    python -m transformer.generate \
+    python -m mogen.generate \
         --transformer_path transformer_checkpoints/best_model.pth \
         --vq_path models/rvq_vae_best.pth \
         --length_estimator_path models/length_estimator_best.pth \
@@ -53,9 +53,9 @@ from typing import List, Optional, Union
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from quantization.encoder_rvq_vae import RVQVAE
-from transformer.mask_transformer import MaskTransformer
-from transformer.residual_transformer import ResidualTransformer
-from transformer.length_estimator import LengthEstimator, load_length_estimator
+from mogen.mask_transformer import MaskTransformer
+from mogen.residual_transformer import ResidualTransformer
+from mogen.length_estimator import LengthEstimator, load_length_estimator
 
 
 # =============================================================================

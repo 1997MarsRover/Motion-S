@@ -1,0 +1,34 @@
+{
+    "_description": "Generation/Inference configuration for text-to-motion",
+    
+    "base_transformer": {
+        "timesteps": 10,
+        "cond_scale": 4.0,
+        "temperature": 1.0,
+        "topk_filter_thres": 0.9
+    },
+    
+    "residual_transformer": {
+        "cond_scale": 5.0,
+        "temperature": 1.0
+    },
+    
+    "length_estimation": {
+        "use_estimator": true,
+        "fallback_length": 50,
+        "min_length": 10,
+        "max_length": 200
+    },
+    
+    "output": {
+        "format": "npy",
+        "save_tokens": false,
+        "save_visualization": true,
+        "fps": 25
+    },
+    
+    "device": {
+        "use_cuda": true,
+        "precision": "float32"
+    }
+}

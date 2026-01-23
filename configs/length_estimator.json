@@ -1,0 +1,34 @@
+{
+    "_description": "LengthEstimator configuration for predicting motion sequence length from text",
+    "_reference": "Uses CLIP text embeddings to predict discrete length bins",
+    
+    "model": {
+        "hidden_dim": 512,
+        "num_layers": 4,
+        "num_bins": 50,
+        "min_length": 40,
+        "max_length": 800,
+        "clip_version": "ViT-B/32",
+        "dropout": 0.3
+    },
+    
+    "training": {
+        "batch_size": 64,
+        "epochs": 100,
+        "learning_rate": 1e-4,
+        "weight_decay": 0.01,
+        "warmup_epochs": 5
+    },
+    
+    "data": {
+        "text_source": "both",
+        "train_split": 0.8,
+        "val_split": 0.1,
+        "downsampling_ratio": 4
+    },
+    
+    "scheduler": {
+        "type": "cosine",
+        "T_max": 100
+    }
+}

@@ -12,7 +12,17 @@ from scipy.spatial.transform import Rotation as R
 # Import from pipeline
 from tokenizer.parser import parse_bvh, compute_channel_starts, forward_kinematics
 from tokenizer.feat_ext import compute_local_rotations, rotation_to_6d
-from tools.vizualizer import sixd_to_rotation
+# Note: sixd_to_rotation needs to be defined or imported
+# from utils.quaternion import cont6d_to_matrix
+def sixd_to_rotation(sixd):
+    """Convert 6D rotation representation to 3x3 rotation matrix."""
+    import torch
+    import numpy as np
+    from utils.quaternion import cont6d_to_matrix
+    if isinstance(sixd, np.ndarray):
+        sixd_tensor = torch.from_numpy(sixd).float()
+        return cont6d_to_matrix(sixd_tensor).numpy()
+    return cont6d_to_matrix(sixd)
 
 def extract_bvh_local_rotations(bvh_path):
     """

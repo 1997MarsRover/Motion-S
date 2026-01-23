@@ -1,0 +1,26 @@
+{
+    "_description": "Common data and model paths",
+    
+    "data": {
+        "motion_dir": "data/motion-s_feats",
+        "metadata_dir": "dataset",
+        "norm_path": "data/motion-s_feats/normalization.npz",
+        "cache_dir": "data/tokenized_cache",
+        "batch_summary": "data/batch_summary.npz"
+    },
+    
+    "models": {
+        "rvq_vae": "models/rvq_vae_best.pth",
+        "mask_transformer": "transformer_checkpoints/best_model.pth",
+        "residual_transformer": "transformer_checkpoints/best_residual_model.pth",
+        "length_estimator": "models/length_estimator_best.pth",
+        "evaluator": "models/text_motion_align_best.pth"
+    },
+    
+    "output": {
+        "rvq_vae": "models",
+        "mask_transformer": "transformer_checkpoints",
+        "residual_transformer": "transformer_checkpoints",
+        "length_estimator": "models"
+    }
+}

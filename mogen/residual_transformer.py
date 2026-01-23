@@ -12,8 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from typing import Optional, Tuple, List
-from transformer.text_encoder import CLIPTextEncoder, TextProjector
-from transformer.mask_transformer import (
+from mogen.text_encoder import CLIPTextEncoder, TextProjector
+from mogen.mask_transformer import (
     PositionalEncoding, InputProcess, OutputProcess,
     lengths_to_mask, cosine_schedule
 )

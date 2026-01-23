@@ -2,7 +2,7 @@
 """
 Add Skeleton Hierarchy to Stitched BVH Files
 
-This script adds the skeleton hierarchy from tools/hierarchy.txt to all
+This script adds the skeleton hierarchy from utils/hierarchy.txt to all
 stitched BVH files that are missing it. Stitched files are identified as
 BVH files named after their parent directory (e.g., dataset/1630/1630.bvh).
 """
@@ -86,7 +86,7 @@ def main():
                         default='/home/anthony_signvrse/KaggleXsignvrse/dataset',
                         help='Directory containing stitched BVH files')
     parser.add_argument('--hierarchy-file',
-                        default='/home/anthony_signvrse/KaggleXsignvrse/tools/hierarchy.txt',
+                        default='/home/anthony_signvrse/KaggleXsignvrse/utils/hierarchy.txt',
                         help='Path to skeleton hierarchy file')
     parser.add_argument('--dry-run', action='store_true',
                         help='Show what would be done without making changes')

@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import tempfile
 import gradio as gr
 import numpy as np
-from transformer.generate import generate_motion as gen_motion, load_models
+from mogen.generate import generate_motion as gen_motion, load_models
 from scripts.visualize_motion import visualize_npy_to_mp4
 
 # Load models once at startup

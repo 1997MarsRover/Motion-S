@@ -52,7 +52,7 @@ GLOSS: HELLO HOW YOU TODAY
 
 ### Motion Feature Dimensions (668-D)
 
-Motion features are extracted from raw BVH files using `tools/motion_process.py`:
+Motion features are extracted from raw BVH files using `utils/motion_process.py`:
 
 | Feature Group | Dimensions | Description |
 |--------------|------------|-------------|
@@ -77,7 +77,7 @@ Motion features are extracted from raw BVH files using `tools/motion_process.py`
 │   STAGE 0: Feature Extraction (Preprocessing)                     │
 │   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━                     │
 │   Raw BVH files → Motion Features (668-D per frame)               │
-│   Tool: tools/motion_process.py                                   │
+│   Tool: utils/motion_process.py                                   │
 │                                                                    │
 │   STAGE 1: Motion Tokenization (RVQ-VAE)                          │
 │   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━                          │
@@ -281,7 +281,7 @@ python motion_process.py \
 
 ### Python API
 ```python
-from tools.motion_process import process_bvh_motion
+from utils.motion_process import process_bvh_motion
 
 # Process single BVH file
 features = process_bvh_motion(
@@ -380,7 +380,7 @@ Final Score = 0.30 × Hierarchical_Token_Accuracy
 
 ```
 KaggleXsignvrse/
-├── tools/
+├── utils/
 │   ├── motion_process.py        # BVH → Motion features extraction
 │   ├── skeleton.py              # Skeleton forward kinematics
 │   └── quaternion.py            # Quaternion utilities

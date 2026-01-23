@@ -63,8 +63,8 @@ except ImportError:
 # Add parent directory to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from transformer.dataset import SignMotionDataset, collate_fn
-from transformer.text_encoder import CLIPTextEncoder
+from mogen.dataset import SignMotionDataset, collate_fn
+from mogen.text_encoder import CLIPTextEncoder
 from quantization.encoder_rvq_vae import RVQVAE, load_rvq_vae
 
 

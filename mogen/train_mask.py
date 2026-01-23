@@ -8,7 +8,7 @@ This script:
 3. Trains the MaskTransformer to predict masked tokens conditioned on text
 
 Usage:
-    python -m transformer.train_transformer \
+    python -m mogen.train_mask \
         --vq_path models/rvq_vae_best.pth \
         --motion_dir data/motion-s_feats \
         --metadata_dir dataset \
@@ -40,10 +40,10 @@ from functools import partial
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from quantization.encoder_rvq_vae import RVQVAE, encode_motion_to_tokens
-from transformer.mask_transformer import MaskTransformer, lengths_to_mask
-from transformer.residual_transformer import ResidualTransformer
-from transformer.dataset import parse_metadata
-from transformer.eval_wrapper import EvaluationWrapper
+from mogen.mask_transformer import MaskTransformer, lengths_to_mask
+from mogen.residual_transformer import ResidualTransformer
+from mogen.dataset import parse_metadata
+from eval.wrapper import EvaluationWrapper
  
 
 
@@ -1302,7 +1302,7 @@ def main():
     # 5. Create MaskTransformer
     # ==================================================
     print("\n" + "="*50)
-    print("Creating MaskTransformer...")
+    print("Creating MaskTransformer (Cross-Attention Architecture)...")
     print("="*50)
     
     model = MaskTransformer(
