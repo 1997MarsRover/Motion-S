@@ -174,12 +174,19 @@ def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_exis
 if __name__ == "__main__":
     import argparse
     
+    # Default directories to push
+    DEFAULT_DIRS = [
+        "/home/anthony_signvrse/KaggleXsignvrse/dataset",
+        "/home/anthony_signvrse/KaggleXsignvrse/data/motion-s_feats",
+    ]
+    
     parser = argparse.ArgumentParser(description="Push dataset to GCP bucket")
     parser.add_argument(
         "--dataset_dir",
         type=str,
-        default="/home/anthony_signvrse/KaggleXsignvrse/dataset",
-        help="Path to dataset directory"
+        nargs="+",
+        default=DEFAULT_DIRS,
+        help="Path(s) to dataset directory(ies) to upload"
     )
     parser.add_argument(
         "--bucket_name",
@@ -207,10 +214,15 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
-    push_to_hub(
-        dataset_dir=args.dataset_dir,
-        bucket_name=args.bucket_name,
-        project=args.project,
-        max_workers=args.max_workers,
-        skip_existing=args.skip_existing
-    )
+    # Push each directory
+    for dataset_dir in args.dataset_dir:
+        print(f"\n{'='*60}")
+        print(f"Pushing directory: {dataset_dir}")
+        print(f"{'='*60}\n")
+        push_to_hub(
+            dataset_dir=dataset_dir,
+            bucket_name=args.bucket_name,
+            project=args.project,
+            max_workers=args.max_workers,
+            skip_existing=args.skip_existing
+        )
