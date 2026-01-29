@@ -157,6 +157,12 @@ def main():
         for row in reader:
             tasks.append({'id': row['id'], 'seq': [n.strip() + ".bvh" for n in row['bvh_files'].split(',')]})
 
+    # Filter to only tasks where the directory actually exists
+    dataset_path = Path(args.dataset_dir)
+    original_count = len(tasks)
+    tasks = [t for t in tasks if (dataset_path / t['id']).exists()]
+    print(f"Found {len(tasks)} sentence directories in {args.dataset_dir} (out of {original_count} in CSV)")
+
     # Limit to sample size if specified
     if args.sample_size:
         tasks = tasks[:args.sample_size]

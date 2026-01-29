@@ -13,3 +13,13 @@ __pycache__/
 dataset/
 datasets/
 motion-s/
+eval_dataset/
+wandb/
+results/
+transformer_checkpoints/
+test_results_rvq/
+notebook_output/
+.ruff_cache/
+uv.lock
+.gradio/
+splits/

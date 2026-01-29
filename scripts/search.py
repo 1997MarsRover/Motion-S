@@ -4,8 +4,8 @@ import time
 import os
 
 # ----------------------------- CONFIG -----------------------------
-CSV_INPUT_PATH = "/home/anthony_signvrse/KaggleXsignvrse/datasets/eng_sentences_sample100000_seed42.csv"
-CSV_OUTPUT_PATH = "glossed_sentences_output.csv"
+CSV_INPUT_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/eng_sentences_sample100000_seed42.csv"
+CSV_OUTPUT_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/glossed_sentences_output.csv"
 
 API_URL = "https://glosser-api-817689209292.europe-west4.run.app/v2/gloss-and-search"
 

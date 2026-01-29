@@ -133,6 +133,7 @@ The sign language glosses were generated using a **fine-tuned Gemma 2 2B model**
 Each BVH file follows the standard Biovision Hierarchy format:
 
 ```
+HIERARCHY
 MOTION
 Frames: <number_of_frames>
 Frame Time: 0.041667

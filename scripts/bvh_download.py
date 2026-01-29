@@ -5,16 +5,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # === Configuration ===
-CREDENTIALS_PATH = "/home/kanyi_signvrse/KaggleXsignvrse/signvrse.json"
+CREDENTIALS_PATH = "/home/anthony_signvrse/KaggleXsignvrse/signvrse.json"
 BUCKET_NAME = "motion-s"
 SOURCE_FOLDER = "bvhs-processed"
-DEST_FOLDER = "/home/kanyi_signvrse/KaggleXsignvrse/dataset"
-CSV_PATH = "/home/kanyi_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
+DEST_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/dataset"  # Existing downloads
+EVAL_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/eval_dataset"  # New downloads go here
+CSV_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
 MAX_WORKERS = 12  # Number of parallel downloads
 # CREDENTIALS_PATH = "/home/anthony_signvrse/KaggleXsignvrse/signvrse.json"
 # BUCKET_NAME = "motion-s"
 # SOURCE_FOLDER = "bvhs-processed"
 # DEST_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/dataset"
+# EVAL_FOLDER = "/home/anthony_signvrse/KaggleXsignvrse/eval_dataset"
 # CSV_PATH = "/home/anthony_signvrse/KaggleXsignvrse/scripts/filtered_low_fingerspelling.csv"
 # MAX_WORKERS = 12  # Number of parallel downloads
 
@@ -25,8 +27,20 @@ os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = CREDENTIALS_PATH
 client = storage.Client()
 bucket = client.bucket(BUCKET_NAME)
 
-# Ensure destination folder exists
+# Ensure destination folders exist
 os.makedirs(DEST_FOLDER, exist_ok=True)
+os.makedirs(EVAL_FOLDER, exist_ok=True)
+
+# Get already downloaded sentence IDs (from both folders)
+def get_existing_sentence_ids():
+    existing_ids = set()
+    for folder in [DEST_FOLDER, EVAL_FOLDER]:
+        if os.path.exists(folder):
+            for name in os.listdir(folder):
+                folder_path = os.path.join(folder, name)
+                if os.path.isdir(folder_path):
+                    existing_ids.add(name)
+    return existing_ids
 
 # Build case-insensitive lookup of available BVH files
 print("Building BVH file index from bucket (case-insensitive)...")
@@ -47,8 +61,8 @@ def download_bvh_for_sentence(row):
     gloss = row['gloss']
     bvh_files_str = row['bvh_files']
     
-    # Create folder for this sentence ID
-    sentence_folder = os.path.join(DEST_FOLDER, str(sentence_id))
+    # Create folder for this sentence ID in EVAL_FOLDER (new downloads)
+    sentence_folder = os.path.join(EVAL_FOLDER, str(sentence_id))
     os.makedirs(sentence_folder, exist_ok=True)
     
     # Create metadata text file with sentence and gloss
@@ -104,7 +118,18 @@ def main():
         reader = csv.DictReader(f)
         rows = list(reader)
     
-    print(f"Found {len(rows)} sentences to process")
+    print(f"Found {len(rows)} sentences in CSV")
+    
+    # Skip already downloaded sentences
+    existing_ids = get_existing_sentence_ids()
+    print(f"Found {len(existing_ids)} already downloaded sentence IDs")
+    
+    rows = [row for row in rows if str(row['id']) not in existing_ids]
+    print(f"New sentences to download: {len(rows)}")
+    
+    if len(rows) == 0:
+        print("No new sentences to download. Exiting.")
+        return
     
     # Process all sentences in parallel
     print(f"Starting parallel download with {MAX_WORKERS} workers...")
@@ -135,10 +160,10 @@ def main():
     
     print("\n" + "="*60)
     print(f"✅ Processing complete!")
-    print(f"   📁 Sentences processed: {len(rows)}")
+    print(f"   📁 New sentences processed: {len(rows)}")
     print(f"   📥 BVH files downloaded: {total_downloaded}")
     print(f"   ❌ Errors: {total_errors}")
-    print(f"   📂 Output folder: {DEST_FOLDER}")
+    print(f"   📂 Output folder: {EVAL_FOLDER}")
 
 
 if __name__ == "__main__":

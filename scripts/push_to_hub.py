@@ -13,6 +13,154 @@ sys.path.insert(0, str(Path().resolve().parent))
 from google.cloud import storage
 from google.api_core import exceptions
 
+
+def delete_npy_outside_folder(bucket, npy_folder, max_workers=8, dry_run=False):
+    """
+    Delete all .npy files in the bucket that are NOT inside the specified folder.
+    
+    Args:
+        bucket: GCS bucket object
+        npy_folder: The folder where npy files should live (e.g., "motion-s_feats")
+        max_workers: Number of parallel delete workers
+        dry_run: If True, only list files that would be deleted without actually deleting
+        
+    Returns:
+        int: Number of files deleted
+    """
+    print(f"\n{'='*60}")
+    print(f"Cleaning up .npy files outside '{npy_folder}/'")
+    print(f"{'='*60}")
+    
+    # Normalize folder path (ensure no leading/trailing slashes for comparison)
+    npy_folder = npy_folder.strip("/")
+    
+    # List all blobs in bucket
+    print("Scanning bucket for .npy files...")
+    all_blobs = list(bucket.list_blobs())
+    
+    # Find npy files outside the designated folder
+    npy_to_delete = []
+    for blob in all_blobs:
+        if blob.name.endswith(".npy"):
+            # Check if this blob is NOT inside the npy_folder
+            if not blob.name.startswith(f"{npy_folder}/"):
+                npy_to_delete.append(blob.name)
+    
+    if not npy_to_delete:
+        print(f"✓ No .npy files found outside '{npy_folder}/'")
+        return 0
+    
+    print(f"Found {len(npy_to_delete)} .npy files outside '{npy_folder}/':")
+    for name in npy_to_delete[:10]:
+        print(f"  - {name}")
+    if len(npy_to_delete) > 10:
+        print(f"  ... and {len(npy_to_delete) - 10} more")
+    
+    if dry_run:
+        print(f"\n[DRY RUN] Would delete {len(npy_to_delete)} files")
+        return 0
+    
+    # Delete files
+    deleted = 0
+    failed = 0
+    
+    def delete_blob(blob_name):
+        try:
+            bucket.blob(blob_name).delete()
+            return (True, blob_name)
+        except Exception as e:
+            return (False, blob_name, str(e))
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(delete_blob, name): name for name in npy_to_delete}
+        
+        with tqdm(total=len(npy_to_delete), desc="Deleting .npy files") as pbar:
+            for future in as_completed(futures):
+                result = future.result()
+                if result[0]:
+                    deleted += 1
+                else:
+                    failed += 1
+                    print(f"  Failed to delete {result[1]}: {result[2]}")
+                pbar.update(1)
+    
+    print(f"\n✓ Deleted {deleted} .npy files, {failed} failed")
+    return deleted
+
+
+def push_npy_to_folder(source_dir, bucket, npy_folder, max_workers=8, skip_existing=False):
+    """
+    Push all .npy files from source_dir to a specific folder in the bucket.
+    
+    Args:
+        source_dir: Local directory containing .npy files
+        bucket: GCS bucket object
+        npy_folder: Target folder in bucket for .npy files
+        max_workers: Number of parallel upload workers
+        skip_existing: If True, skip files that already exist
+        
+    Returns:
+        tuple: (uploaded, skipped, failed)
+    """
+    print(f"\n{'='*60}")
+    print(f"Pushing .npy files to '{npy_folder}/'")
+    print(f"{'='*60}")
+    
+    # Normalize folder path
+    npy_folder = npy_folder.strip("/")
+    
+    # Collect all .npy files
+    source_path = Path(source_dir)
+    if not source_path.exists():
+        raise FileNotFoundError(f"Source directory not found: {source_dir}")
+    
+    npy_files = []
+    for root, dirs, files in os.walk(source_dir):
+        for file in files:
+            if file.endswith(".npy"):
+                file_path = Path(root) / file
+                # Just use the filename, put all in the target folder
+                blob_path = f"{npy_folder}/{file}"
+                npy_files.append((str(file_path), blob_path))
+    
+    if not npy_files:
+        print(f"No .npy files found in {source_dir}")
+        return 0, 0, 0
+    
+    print(f"Found {len(npy_files)} .npy files to upload")
+    
+    # Upload files
+    uploaded = 0
+    skipped = 0
+    failed = 0
+    
+    upload_func = partial(upload_file, bucket=bucket, skip_existing=skip_existing)
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(upload_func, file_path, blob_path): (file_path, blob_path)
+            for file_path, blob_path in npy_files
+        }
+        
+        with tqdm(total=len(npy_files), desc="Uploading .npy files") as pbar:
+            for future in as_completed(futures):
+                try:
+                    success, blob_path, message = future.result()
+                    if success:
+                        if "skipped" in message:
+                            skipped += 1
+                        else:
+                            uploaded += 1
+                    else:
+                        failed += 1
+                except Exception as e:
+                    failed += 1
+                pbar.update(1)
+    
+    print(f"\n✓ Uploaded: {uploaded}, Skipped: {skipped}, Failed: {failed}")
+    return uploaded, skipped, failed
+
+
 def upload_file(file_path, blob_path, bucket, skip_existing=False):
     """
     Upload a single file to GCS bucket.
@@ -46,6 +194,192 @@ def upload_file(file_path, blob_path, bucket, skip_existing=False):
         
     except Exception as e:
         return (False, blob_path, f"error: {str(e)}")
+
+def push_eval_public_metadata_only(eval_public_dir, bucket_name, bucket_folder="eval_dataset_public", project=None, max_workers=8, skip_existing=False):
+    """
+    Push eval_dataset_public to bucket but ONLY metadata.txt files (no BVH files).
+    
+    Args:
+        eval_public_dir: Path to eval_dataset_public directory
+        bucket_name: Name of the GCP bucket
+        bucket_folder: Target folder in bucket (default: "eval_dataset_public")
+        project: Optional GCP project ID
+        max_workers: Number of parallel upload workers
+        skip_existing: If True, skip files that already exist
+    """
+    try:
+        # Initialize client
+        if project:
+            client = storage.Client(project=project)
+        else:
+            client = storage.Client()
+        
+        bucket = client.bucket(bucket_name)
+        if not bucket.exists():
+            raise ValueError(f"Bucket '{bucket_name}' does not exist or is not accessible")
+        
+        # Collect only metadata.txt files
+        eval_path = Path(eval_public_dir)
+        if not eval_path.exists():
+            raise FileNotFoundError(f"Eval public directory not found: {eval_public_dir}")
+        
+        metadata_files = []
+        for seq_dir in eval_path.iterdir():
+            if seq_dir.is_dir():
+                metadata_path = seq_dir / "metadata.txt"
+                if metadata_path.exists():
+                    # Preserve structure: eval_dataset_public/{seq_id}/metadata.txt
+                    rel_path = metadata_path.relative_to(eval_path)
+                    blob_path = f"{bucket_folder}/{rel_path}"
+                    metadata_files.append((str(metadata_path), blob_path))
+        
+        if not metadata_files:
+            print(f"No metadata.txt files found in {eval_public_dir}")
+            return
+        
+        print(f"\n{'='*60}")
+        print(f"Pushing eval_dataset_public (METADATA ONLY)")
+        print(f"  Source: {eval_public_dir}")
+        print(f"  Target: {bucket_folder}/")
+        print(f"  Files: {len(metadata_files)} metadata.txt files")
+        print(f"{'='*60}")
+        
+        # Upload files
+        uploaded = 0
+        skipped = 0
+        failed = 0
+        failed_files = []
+        
+        upload_func = partial(upload_file, bucket=bucket, skip_existing=skip_existing)
+        
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_file = {
+                executor.submit(upload_func, file_path, blob_path): (file_path, blob_path)
+                for file_path, blob_path in metadata_files
+            }
+            
+            with tqdm(total=len(metadata_files), desc="Uploading metadata files") as pbar:
+                for future in as_completed(future_to_file):
+                    file_path, blob_path = future_to_file[future]
+                    try:
+                        success, blob_path_result, message = future.result()
+                        if success:
+                            if "skipped" in message:
+                                skipped += 1
+                            else:
+                                uploaded += 1
+                        else:
+                            failed += 1
+                            failed_files.append((blob_path_result, message))
+                    except Exception as e:
+                        failed += 1
+                        failed_files.append((blob_path, f"exception: {str(e)}"))
+                    finally:
+                        pbar.update(1)
+        
+        print(f"\n✓ Uploaded: {uploaded}, Skipped: {skipped}, Failed: {failed}")
+        if failed_files:
+            print("\nFailed files:")
+            for blob_path, error in failed_files[:10]:
+                print(f"  - {blob_path}: {error}")
+        
+    except Exception as e:
+        print(f"Error pushing eval public: {e}")
+        raise
+
+
+def push_training_data_to_train_folder(dataset_dir, bucket_name, bucket_folder="Train", project=None, max_workers=8, skip_existing=False):
+    """
+    Push training data from dataset/ directory to bucket/Train/ folder.
+    
+    Args:
+        dataset_dir: Path to dataset directory (contains sequence folders)
+        bucket_name: Name of the GCP bucket
+        bucket_folder: Target folder in bucket (default: "Train")
+        project: Optional GCP project ID
+        max_workers: Number of parallel upload workers
+        skip_existing: If True, skip files that already exist
+    """
+    try:
+        # Initialize client
+        if project:
+            client = storage.Client(project=project)
+        else:
+            client = storage.Client()
+        
+        bucket = client.bucket(bucket_name)
+        if not bucket.exists():
+            raise ValueError(f"Bucket '{bucket_name}' does not exist or is not accessible")
+        
+        # Collect all files from dataset directory
+        dataset_path = Path(dataset_dir)
+        if not dataset_path.exists():
+            raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
+        
+        all_files = []
+        for root, dirs, files in os.walk(dataset_dir):
+            for file in files:
+                file_path = Path(root) / file
+                # Get relative path from dataset_dir
+                rel_path = file_path.relative_to(dataset_path)
+                # Put in Train/ folder: Train/{seq_id}/...
+                blob_path = f"{bucket_folder}/{rel_path}"
+                all_files.append((str(file_path), blob_path))
+        
+        if not all_files:
+            print(f"No files found in {dataset_dir}")
+            return
+        
+        print(f"\n{'='*60}")
+        print(f"Pushing training data to '{bucket_folder}/'")
+        print(f"  Source: {dataset_dir}")
+        print(f"  Target: {bucket_folder}/")
+        print(f"  Files: {len(all_files)}")
+        print(f"{'='*60}")
+        
+        # Upload files
+        uploaded = 0
+        skipped = 0
+        failed = 0
+        failed_files = []
+        
+        upload_func = partial(upload_file, bucket=bucket, skip_existing=skip_existing)
+        
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_file = {
+                executor.submit(upload_func, file_path, blob_path): (file_path, blob_path)
+                for file_path, blob_path in all_files
+            }
+            
+            with tqdm(total=len(all_files), desc="Uploading training data") as pbar:
+                for future in as_completed(future_to_file):
+                    file_path, blob_path = future_to_file[future]
+                    try:
+                        success, blob_path_result, message = future.result()
+                        if success:
+                            if "skipped" in message:
+                                skipped += 1
+                            else:
+                                uploaded += 1
+                        else:
+                            failed += 1
+                            failed_files.append((blob_path_result, message))
+                    except Exception as e:
+                        failed += 1
+                        failed_files.append((blob_path, f"exception: {str(e)}"))
+                    finally:
+                        pbar.update(1)
+        
+        print(f"\n✓ Uploaded: {uploaded}, Skipped: {skipped}, Failed: {failed}")
+        if failed_files:
+            print("\nFailed files:")
+            for blob_path, error in failed_files[:10]:
+                print(f"  - {blob_path}: {error}")
+        
+    except Exception as e:
+        print(f"Error pushing training data: {e}")
+        raise
+
 
 def push_to_hub(dataset_dir, bucket_name, project=None, max_workers=8, skip_existing=False):
     """
@@ -211,18 +545,144 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip files that already exist in bucket (default: replace existing)"
     )
+    parser.add_argument(
+        "--npy-only",
+        action="store_true",
+        help="Only push .npy files to a dedicated folder and clean up .npy files elsewhere"
+    )
+    parser.add_argument(
+        "--npy-folder",
+        type=str,
+        default="motion-s_feats",
+        help="Target folder for .npy files in bucket (default: motion-s_feats)"
+    )
+    parser.add_argument(
+        "--npy-source",
+        type=str,
+        default="/home/anthony_signvrse/KaggleXsignvrse/data/motion-s_feats",
+        help="Source directory for .npy files (default: data/motion-s_feats)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be deleted without actually deleting"
+    )
+    parser.add_argument(
+        "--eval-public",
+        action="store_true",
+        help="Push eval_dataset_public (metadata.txt only) to bucket"
+    )
+    parser.add_argument(
+        "--eval-public-dir",
+        type=str,
+        default="/home/anthony_signvrse/KaggleXsignvrse/splits/eval_dataset_public",
+        help="Path to eval_dataset_public directory"
+    )
+    parser.add_argument(
+        "--eval-public-folder",
+        type=str,
+        default="Test",
+        help="Target folder in bucket for eval public (default: eval_dataset_public)"
+    )
+    parser.add_argument(
+        "--train-data",
+        action="store_true",
+        help="Push training data from dataset/ to bucket/Train/ folder"
+    )
+    parser.add_argument(
+        "--train-dir",
+        type=str,
+        default="/home/anthony_signvrse/KaggleXsignvrse/dataset",
+        help="Path to dataset directory with training sequences"
+    )
+    parser.add_argument(
+        "--train-folder",
+        type=str,
+        default="Train",
+        help="Target folder in bucket for training data (default: Train)"
+    )
     
     args = parser.parse_args()
     
-    # Push each directory
-    for dataset_dir in args.dataset_dir:
-        print(f"\n{'='*60}")
-        print(f"Pushing directory: {dataset_dir}")
-        print(f"{'='*60}\n")
-        push_to_hub(
-            dataset_dir=dataset_dir,
+    # Initialize GCS client
+    if args.project:
+        client = storage.Client(project=args.project)
+    else:
+        client = storage.Client()
+    
+    bucket = client.bucket(args.bucket_name)
+    if not bucket.exists():
+        raise ValueError(f"Bucket '{args.bucket_name}' does not exist or is not accessible")
+    
+    if args.eval_public:
+        # =================================================================
+        # EVAL PUBLIC MODE: Push eval_dataset_public (metadata.txt only)
+        # =================================================================
+        push_eval_public_metadata_only(
+            eval_public_dir=args.eval_public_dir,
             bucket_name=args.bucket_name,
+            bucket_folder=args.eval_public_folder,
             project=args.project,
             max_workers=args.max_workers,
             skip_existing=args.skip_existing
         )
+    
+    elif args.train_data:
+        # =================================================================
+        # TRAIN DATA MODE: Push training data to Train/ folder
+        # =================================================================
+        push_training_data_to_train_folder(
+            dataset_dir=args.train_dir,
+            bucket_name=args.bucket_name,
+            bucket_folder=args.train_folder,
+            project=args.project,
+            max_workers=args.max_workers,
+            skip_existing=args.skip_existing
+        )
+    
+    elif args.npy_only:
+        # =================================================================
+        # NPY-ONLY MODE: Push .npy to folder and clean up others
+        # =================================================================
+        print(f"\n{'='*60}")
+        print(f"NPY-ONLY MODE")
+        print(f"  Source: {args.npy_source}")
+        print(f"  Target folder: {args.npy_folder}/")
+        print(f"  Bucket: {args.bucket_name}")
+        print(f"{'='*60}")
+        
+        # Step 1: Upload .npy files to the designated folder
+        push_npy_to_folder(
+            source_dir=args.npy_source,
+            bucket=bucket,
+            npy_folder=args.npy_folder,
+            max_workers=args.max_workers,
+            skip_existing=args.skip_existing
+        )
+        
+        # Step 2: Delete .npy files outside the designated folder
+        delete_npy_outside_folder(
+            bucket=bucket,
+            npy_folder=args.npy_folder,
+            max_workers=args.max_workers,
+            dry_run=args.dry_run
+        )
+        
+        print(f"\n{'='*60}")
+        print("NPY-ONLY MODE COMPLETE")
+        print(f"{'='*60}")
+    else:
+        # =================================================================
+        # STANDARD MODE: Push entire directories
+        # =================================================================
+        for dataset_dir in args.dataset_dir:
+            print(f"\n{'='*60}")
+            print(f"Pushing directory: {dataset_dir}")
+            print(f"{'='*60}\n")
+            push_to_hub(
+                dataset_dir=dataset_dir,
+                bucket_name=args.bucket_name,
+                project=args.project,
+                max_workers=args.max_workers,
+                skip_existing=args.skip_existing
+            )
