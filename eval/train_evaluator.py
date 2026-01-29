@@ -139,10 +139,10 @@ class InfoNCELoss(nn.Module):
         if learnable_temp:
             # Learnable temperature (log scale for stability)
             # Clamped tightly to prevent gaming the loss
-            self.log_temp = nn.Parameter(torch.log(torch.tensor(1.0 / temperature)))
+            self.log_temp = nn.Parameter(torch.log(torch.tensor(temperature)))
         else:
             # Fixed temperature (recommended for stable training)
-            self.register_buffer('log_temp', torch.log(torch.tensor(1.0 / temperature)))
+            self.register_buffer('log_temp', torch.log(torch.tensor(temperature)))
         
         self.learnable_temp = learnable_temp
     

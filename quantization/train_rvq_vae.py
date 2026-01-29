@@ -33,7 +33,82 @@ from quantization.encoder_rvq_vae import (
     RVQVAE, 
     compute_rvq_loss
 )
-from tokenizer.train_tokenizer import MotionDataset, collate_fn
+# from tokenizer.train_tokenizer import MotionDataset, collate_fn
+
+class MotionDataset(Dataset):
+    """Dataset for motion sequences with variable lengths."""
+    
+    def __init__(self, all_features, sequence_lengths, sequence_starts, max_length=None, logger=None):
+        """
+        Args:
+            all_features: (total_frames, D_POSE) - concatenated features
+            sequence_lengths: (num_sequences,) - length of each sequence
+            sequence_starts: (num_sequences,) - starting index for each sequence
+            max_length: Optional max sequence length (for padding/truncation)
+            logger: Logger instance for logging
+        """
+        self.all_features = all_features
+        self.sequence_lengths = sequence_lengths
+        self.sequence_starts = sequence_starts
+        self.max_length = max_length
+        self.num_sequences = len(sequence_lengths)
+        self.logger = logger
+        
+        if self.logger:
+            self.logger.debug(f"Dataset initialized with {self.num_sequences} sequences")
+            if max_length:
+                self.logger.debug(f"Max sequence length set to: {max_length}")
+        
+    def __len__(self):
+        return self.num_sequences
+    
+    def __getitem__(self, idx):
+        start_idx = self.sequence_starts[idx]
+        length = self.sequence_lengths[idx]
+        end_idx = start_idx + length
+        
+        # Extract sequence
+        sequence = self.all_features[start_idx:end_idx]  # (length, D_POSE)
+        
+        # Truncate or pad if max_length is specified
+        if self.max_length is not None:
+            if length > self.max_length:
+                # Truncate
+                sequence = sequence[:self.max_length]
+                length = self.max_length
+            elif length < self.max_length:
+                # Pad with zeros
+                pad_length = self.max_length - length
+                padding = np.zeros((pad_length, sequence.shape[1]))
+                sequence = np.vstack([sequence, padding])
+        
+        return torch.from_numpy(sequence).float(), length
+
+
+def collate_fn(batch, downsampling_ratio=4):
+    """Custom collate function to handle variable-length sequences."""
+    sequences, lengths = zip(*batch)
+    max_len = max(lengths)
+    
+    # Pad to make divisible by downsampling_ratio to avoid dimension mismatches
+    # after encode/decode cycle
+    if max_len % downsampling_ratio != 0:
+        max_len = ((max_len // downsampling_ratio) + 1) * downsampling_ratio
+    
+    # Pad sequences to same length
+    padded_sequences = []
+    for seq, length in zip(sequences, lengths):
+        if seq.shape[0] < max_len:
+            pad = torch.zeros(max_len - seq.shape[0], seq.shape[1])
+            seq = torch.cat([seq, pad], dim=0)
+        padded_sequences.append(seq)
+    
+    # Stack into batch: (B, N, D_POSE)
+    batch_tensor = torch.stack(padded_sequences)
+    lengths_tensor = torch.tensor(lengths)
+    
+    return batch_tensor, lengths_tensor
+
 
 
 def length_to_mask(length, max_len, device=None):
@@ -1104,76 +1179,16 @@ if __name__ == "__main__":
         description="Train RVQ-VAE model for motion quantization"
     )
     parser.add_argument(
-        "--batch_summary",
+        "--data_dir",
         type=str,
-        default="data/batch_summary.npz",
-        help="Path to batch_summary.npz file OR directory containing .npy files (from motion_process.py)"
+        default="data/motion-s_feats",
+        help="Directory containing .npy motion feature files"
     )
     parser.add_argument(
         "--output_dir",
         type=str,
-        default="models",
+        default="models/rvq_vae",
         help="Directory to save models and checkpoints"
-    )
-    parser.add_argument(
-        "--latent_dim",
-        type=int,
-        default=256,
-        help="Latent dimension (default: 256)"
-    )
-    parser.add_argument(
-        "--downsampling_ratio",
-        type=int,
-        default=4,
-        help="Downsampling ratio (default: 4)"
-    )
-    parser.add_argument(
-        "--num_layers",
-        type=int,
-        default=4,
-        help="Number of encoder/decoder layers (default: 4)"
-    )
-    parser.add_argument(
-        "--hidden_dim",
-        type=int,
-        default=512,
-        help="Hidden dimension (default: 512)"
-    )
-    parser.add_argument(
-        "--num_quantizers",
-        type=int,
-        default=6,
-        help="Number of quantization layers V+1 (default: 6)"
-    )
-    parser.add_argument(
-        "--num_embeddings",
-        type=int,
-        default=512,
-        help="Codebook size (default: 512)"
-    )
-    parser.add_argument(
-        "--commitment_cost",
-        type=float,
-        default=1.0,
-        help="Commitment loss weight (default: 1.0)"
-    )
-    parser.add_argument(
-        "--decay",
-        type=float,
-        default=0.99,
-        help="EMA decay rate (default: 0.99)"
-    )
-    parser.add_argument(
-        "--quantization_dropout",
-        type=float,
-        default=0.2,
-        help="Quantization dropout probability (default: 0.2)"
-    )
-    parser.add_argument(
-        "--beta",
-        type=float,
-        default=1.0,
-        help="Beta weight for commitment loss in total loss (default: 1.0)"
     )
     parser.add_argument(
         "--batch_size",
@@ -1194,193 +1209,41 @@ if __name__ == "__main__":
         help="Learning rate (default: 2e-4)"
     )
     parser.add_argument(
-        "--max_seq_length",
-        type=int,
-        default=None,
-        help="Maximum sequence length (default: None, no limit)"
-    )
-    parser.add_argument(
         "--resume_from",
         type=str,
         default=None,
-        help="Path to checkpoint to resume from (default: None)"
+        help="Path to checkpoint to resume from"
     )
     parser.add_argument(
-        "--log_level",
-        type=str,
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        help="Logging level (default: INFO)"
-    )
-    parser.add_argument(
-        "--gradient_accumulation_steps",
+        "--num_quantizers",
         type=int,
-        default=1,
-        help="Number of gradient accumulation steps (default: 1). "
-             "Effective batch size = batch_size × gradient_accumulation_steps"
+        default=6,
+        help="Number of quantization layers (default: 6)"
     )
     parser.add_argument(
-        "--use_mixed_precision",
-        action="store_true",
-        default=True,
-        help="Enable mixed precision training (FP16/BF16) to reduce memory usage (default: True)"
-    )
-    parser.add_argument(
-        "--no_mixed_precision",
-        dest="use_mixed_precision",
-        action="store_false",
-        help="Disable mixed precision training"
-    )
-    parser.add_argument(
-        "--mixed_precision_dtype",
-        type=str,
-        default="float16",
-        choices=["float16", "bfloat16"],
-        help="Mixed precision dtype: float16 or bfloat16 (default: float16). "
-             "bfloat16 is recommended for newer GPUs (A100, H100)"
-    )
-    
-    # SnapMoGen-style training parameters
-    parser.add_argument(
-        "--lambda_global",
-        type=float,
-        default=1.5,
-        help="Weight for global/root loss (default: 1.5, SnapMoGen style)"
-    )
-    parser.add_argument(
-        "--lambda_commit",
-        type=float,
-        default=0.02,
-        help="Weight for commitment loss (default: 0.02, SnapMoGen style)"
-    )
-    parser.add_argument(
-        "--lambda_vel",
-        type=float,
-        default=2.0,
-        help="Weight for velocity loss (default: 2.0, SnapMoGen style)"
-    )
-    parser.add_argument(
-        "--use_smooth_l1",
-        action="store_true",
-        default=True,
-        help="Use SmoothL1Loss instead of L1Loss (default: True)"
-    )
-    parser.add_argument(
-        "--no_smooth_l1",
-        dest="use_smooth_l1",
-        action="store_false",
-        help="Disable SmoothL1Loss, use L1Loss"
-    )
-    parser.add_argument(
-        "--use_sequence_masking",
-        action="store_true",
-        default=True,
-        help="Use sequence masking for variable-length sequences (default: True)"
-    )
-    parser.add_argument(
-        "--no_sequence_masking",
-        dest="use_sequence_masking",
-        action="store_false",
-        help="Disable sequence masking"
-    )
-    parser.add_argument(
-        "--warm_up_iter",
+        "--num_embeddings",
         type=int,
-        default=2000,
-        help="Number of warm-up iterations for learning rate (default: 2000)"
+        default=512,
+        help="Codebook size (default: 512)"
     )
     parser.add_argument(
-        "--lr_scheduler",
-        type=str,
-        default="multistep",
-        choices=["multistep", "cosine", "none"],
-        help="Learning rate scheduler: multistep, cosine, or none (default: multistep)"
-    )
-    parser.add_argument(
-        "--lr_milestones",
+        "--max_seq_length",
         type=int,
-        nargs="+",
-        default=[300, 700],
-        help="Milestones for MultiStepLR scheduler (default: [300, 700])"
-    )
-    parser.add_argument(
-        "--lr_gamma",
-        type=float,
-        default=0.3,
-        help="Gamma for MultiStepLR scheduler (default: 0.3)"
-    )
-    parser.add_argument(
-        "--gradient_clip_norm",
-        type=float,
-        default=0.5,
-        help="Gradient clipping max norm (default: 0.5, set to 0 to disable)"
-    )
-    parser.add_argument(
-        "--use_ema",
-        action="store_true",
-        default=False,
-        help="Enable Exponential Moving Average (EMA) for model weights (default: False)"
-    )
-    parser.add_argument(
-        "--ema_decay",
-        type=float,
-        default=0.9999,
-        help="EMA decay rate (default: 0.9999)"
-    )
-    parser.add_argument(
-        "--eval_interval",
-        type=int,
-        default=10,
-        help="Evaluate every N epochs (default: 10, set to 0 to disable)"
-    )
-    parser.add_argument(
-        "--weight_decay",
-        type=float,
-        default=0.0,
-        help="Weight decay for AdamW optimizer (default: 0.0, SnapMoGen style)"
+        default=512,
+        help="Max sequence length - longer sequences are truncated (default: 512)"
     )
     
     args = parser.parse_args()
     
-    # Convert log level string to logging constant
-    log_level = getattr(logging, args.log_level)
-    
     train_rvq_vae(
-        batch_summary_path=args.batch_summary,
+        batch_summary_path=args.data_dir,
         output_dir=args.output_dir,
-        latent_dim=args.latent_dim,
-        downsampling_ratio=args.downsampling_ratio,
-        num_layers=args.num_layers,
-        hidden_dim=args.hidden_dim,
-        num_quantizers=args.num_quantizers,
-        num_embeddings=args.num_embeddings,
-        commitment_cost=args.commitment_cost,
-        decay=args.decay,
-        quantization_dropout=args.quantization_dropout,
-        beta=args.beta,
         batch_size=args.batch_size,
         num_epochs=args.num_epochs,
         learning_rate=args.learning_rate,
-        max_seq_length=args.max_seq_length,
-        log_level=log_level,
         resume_from=args.resume_from,
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
-        use_mixed_precision=args.use_mixed_precision,
-        mixed_precision_dtype=args.mixed_precision_dtype,
-        # SnapMoGen-style parameters
-        lambda_global=args.lambda_global,
-        lambda_commit=args.lambda_commit,
-        lambda_vel=args.lambda_vel,
-        use_smooth_l1=args.use_smooth_l1,
-        use_sequence_masking=args.use_sequence_masking,
-        warm_up_iter=args.warm_up_iter,
-        lr_scheduler=args.lr_scheduler,
-        lr_milestones=args.lr_milestones,
-        lr_gamma=args.lr_gamma,
-        gradient_clip_norm=args.gradient_clip_norm,
-        use_ema=args.use_ema,
-        ema_decay=args.ema_decay,
-        eval_interval=args.eval_interval,
-        weight_decay=args.weight_decay
+        num_quantizers=args.num_quantizers,
+        num_embeddings=args.num_embeddings,
+        max_seq_length=args.max_seq_length,
     )
 

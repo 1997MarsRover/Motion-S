@@ -170,8 +170,9 @@ def load_real_motions(
         motion_path = motion_dir / f"{seq_id}.npy"
         if motion_path.exists():
             motion = np.load(motion_path)
-            # Normalize
-            motion = (motion - mean) / std
+            # Keep in raw (denormalized) space to match generated motions
+            # Note: Generated motions are denormalized after decoding, so real motions
+            # should also be in raw space for fair FID comparison
             motions.append(motion)
             lengths.append(len(motion))
     
