@@ -21,5 +21,11 @@ notebook_output/*
 .ruff_cache/*
 uv.lock
 .gradio/*
+eval_dataset/*
+eval_dataset_public/*
+eval_dataset_private/*
+split_info.json
+
+splits/
 
 
