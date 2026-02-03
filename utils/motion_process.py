@@ -36,8 +36,8 @@ from tqdm import tqdm
 import logging
 
 # Import from utils package
-from utils.quaternion import *
-from utils.skeleton import Skeleton
+from quaternion import *
+from skeleton import Skeleton
 
 
 # Import pymotion for BVH loading
@@ -675,8 +675,8 @@ if __name__ == "__main__":
                         help='Target directory for numpy feature files')
     parser.add_argument('--now-fps', type=int, default=24,
                         help='Original frame rate of BVH files (default: 24)')
-    parser.add_argument('--target-fps', type=int, default=30,
-                        help='Target frame rate for features (default: 30)')
+    parser.add_argument('--target-fps', type=int, default=24,
+                        help='Target frame rate for features (default: 24, same as source)')
     parser.add_argument('--feet-thre', type=float, default=0.11,
                         help='Foot contact detection threshold')
     parser.add_argument('--overwrite', action='store_true',

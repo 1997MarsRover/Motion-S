@@ -288,9 +288,168 @@ def push_eval_public_metadata_only(eval_public_dir, bucket_name, bucket_folder="
         raise
 
 
+def cleanup_bucket_for_participants(bucket, train_folder="Train", dry_run=False, max_workers=8):
+    """
+    Delete all files in bucket EXCEPT participant data:
+    - train.csv, test.csv, sample_submission.csv (at root)
+    - Train/{seq_id}/{seq_id}.bvh and Train/{seq_id}/metadata.txt
+    
+    Args:
+        bucket: GCS bucket object
+        train_folder: Name of training folder (default: "Train")
+        dry_run: If True, only list files that would be deleted
+        max_workers: Number of parallel delete workers
+        
+    Returns:
+        int: Number of files deleted
+    """
+    print(f"\n{'='*60}")
+    print("Cleaning up bucket - keeping only participant data")
+    print(f"{'='*60}")
+    
+    # Define what to KEEP
+    keep_csv_files = {"train.csv", "test.csv", "sample_submission.csv"}
+    
+    # List all blobs in bucket
+    print("Scanning bucket for files to delete...")
+    all_blobs = list(bucket.list_blobs())
+    
+    blobs_to_delete = []
+    blobs_to_keep = []
+    
+    for blob in all_blobs:
+        name = blob.name
+        
+        # Keep CSV files at root
+        if name in keep_csv_files:
+            blobs_to_keep.append(name)
+            continue
+        
+        # Keep Train/{seq_id}/{seq_id}.bvh and Train/{seq_id}/metadata.txt
+        if name.startswith(f"{train_folder}/"):
+            parts = name.split("/")
+            if len(parts) == 3:
+                seq_id = parts[1]
+                filename = parts[2]
+                # Keep only {seq_id}.bvh and metadata.txt
+                if filename == f"{seq_id}.bvh" or filename == "metadata.txt":
+                    blobs_to_keep.append(name)
+                    continue
+        
+        # Everything else should be deleted
+        blobs_to_delete.append(blob.name)
+    
+    print(f"  Files to keep: {len(blobs_to_keep)}")
+    print(f"  Files to delete: {len(blobs_to_delete)}")
+    
+    if not blobs_to_delete:
+        print("✓ No files to delete - bucket is clean")
+        return 0
+    
+    # Show some examples of what will be deleted
+    print("\nFiles to delete (first 20):")
+    for name in blobs_to_delete[:20]:
+        print(f"  - {name}")
+    if len(blobs_to_delete) > 20:
+        print(f"  ... and {len(blobs_to_delete) - 20} more")
+    
+    if dry_run:
+        print(f"\n[DRY RUN] Would delete {len(blobs_to_delete)} files")
+        return 0
+    
+    # Delete files
+    deleted = 0
+    failed = 0
+    
+    def delete_blob(blob_name):
+        try:
+            bucket.blob(blob_name).delete()
+            return (True, blob_name)
+        except Exception as e:
+            return (False, blob_name, str(e))
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(delete_blob, name): name for name in blobs_to_delete}
+        
+        with tqdm(total=len(blobs_to_delete), desc="Deleting files") as pbar:
+            for future in as_completed(futures):
+                result = future.result()
+                if result[0]:
+                    deleted += 1
+                else:
+                    failed += 1
+                    print(f"  Failed to delete {result[1]}: {result[2]}")
+                pbar.update(1)
+    
+    print(f"\n✓ Deleted {deleted} files, {failed} failed")
+    return deleted
+
+
+def push_csv_files(data_dir, bucket_name, project=None, skip_existing=False):
+    """
+    Push CSV files (train.csv, test.csv, sample_submission.csv) to bucket root.
+    
+    Args:
+        data_dir: Path to data directory containing CSV files
+        bucket_name: Name of the GCP bucket
+        project: Optional GCP project ID
+        skip_existing: If True, skip files that already exist
+    """
+    try:
+        # Initialize client
+        if project:
+            client = storage.Client(project=project)
+        else:
+            client = storage.Client()
+        
+        bucket = client.bucket(bucket_name)
+        if not bucket.exists():
+            raise ValueError(f"Bucket '{bucket_name}' does not exist or is not accessible")
+        
+        data_path = Path(data_dir)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Data directory not found: {data_dir}")
+        
+        # CSV files to upload (for participants)
+        csv_files = ["train.csv", "test.csv", "sample_submission.csv"]
+        
+        print(f"\n{'='*60}")
+        print(f"Pushing CSV files to bucket root")
+        print(f"  Source: {data_dir}")
+        print(f"  Files: {csv_files}")
+        print(f"{'='*60}")
+        
+        uploaded = 0
+        skipped = 0
+        
+        for csv_file in csv_files:
+            csv_path = data_path / csv_file
+            if not csv_path.exists():
+                print(f"  Warning: {csv_file} not found, skipping")
+                continue
+            
+            success, _, message = upload_file(str(csv_path), csv_file, bucket, skip_existing)
+            if success:
+                if "skipped" in message:
+                    print(f"  Skipped: {csv_file} (already exists)")
+                    skipped += 1
+                else:
+                    print(f"  Uploaded: {csv_file}")
+                    uploaded += 1
+            else:
+                print(f"  Failed: {csv_file} - {message}")
+        
+        print(f"\n✓ Uploaded: {uploaded}, Skipped: {skipped}")
+        
+    except Exception as e:
+        print(f"Error pushing CSV files: {e}")
+        raise
+
+
 def push_training_data_to_train_folder(dataset_dir, bucket_name, bucket_folder="Train", project=None, max_workers=8, skip_existing=False):
     """
     Push training data from dataset/ directory to bucket/Train/ folder.
+    Only uploads id.bvh and metadata.txt per folder (no other BVH files).
     
     Args:
         dataset_dir: Path to dataset directory (contains sequence folders)
@@ -311,20 +470,29 @@ def push_training_data_to_train_folder(dataset_dir, bucket_name, bucket_folder="
         if not bucket.exists():
             raise ValueError(f"Bucket '{bucket_name}' does not exist or is not accessible")
         
-        # Collect all files from dataset directory
+        # Collect only id.bvh and metadata.txt from each sequence folder
         dataset_path = Path(dataset_dir)
         if not dataset_path.exists():
             raise FileNotFoundError(f"Dataset directory not found: {dataset_dir}")
         
         all_files = []
-        for root, dirs, files in os.walk(dataset_dir):
-            for file in files:
-                file_path = Path(root) / file
-                # Get relative path from dataset_dir
-                rel_path = file_path.relative_to(dataset_path)
-                # Put in Train/ folder: Train/{seq_id}/...
-                blob_path = f"{bucket_folder}/{rel_path}"
-                all_files.append((str(file_path), blob_path))
+        for seq_dir in dataset_path.iterdir():
+            if not seq_dir.is_dir():
+                continue
+            
+            seq_id = seq_dir.name
+            
+            # Only include: {seq_id}.bvh (stitched) and metadata.txt
+            stitched_bvh = seq_dir / f"{seq_id}.bvh"
+            metadata_file = seq_dir / "metadata.txt"
+            
+            if stitched_bvh.exists():
+                blob_path = f"{bucket_folder}/{seq_id}/{seq_id}.bvh"
+                all_files.append((str(stitched_bvh), blob_path))
+            
+            if metadata_file.exists():
+                blob_path = f"{bucket_folder}/{seq_id}/metadata.txt"
+                all_files.append((str(metadata_file), blob_path))
         
         if not all_files:
             print(f"No files found in {dataset_dir}")
@@ -334,7 +502,7 @@ def push_training_data_to_train_folder(dataset_dir, bucket_name, bucket_folder="
         print(f"Pushing training data to '{bucket_folder}/'")
         print(f"  Source: {dataset_dir}")
         print(f"  Target: {bucket_folder}/")
-        print(f"  Files: {len(all_files)}")
+        print(f"  Files: {len(all_files)} (only id.bvh + metadata.txt per folder)")
         print(f"{'='*60}")
         
         # Upload files
@@ -601,6 +769,27 @@ if __name__ == "__main__":
         default="Train",
         help="Target folder in bucket for training data (default: Train)"
     )
+    parser.add_argument(
+        "--csv-files",
+        action="store_true",
+        help="Push CSV files (train.csv, test.csv, sample_submission.csv) to bucket root"
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default="/home/anthony_signvrse/KaggleXsignvrse/data",
+        help="Path to data directory containing CSV files"
+    )
+    parser.add_argument(
+        "--participant-data",
+        action="store_true",
+        help="Push all participant data: CSVs + training BVH files (use with --skip-existing for updates)"
+    )
+    parser.add_argument(
+        "--clean-bucket",
+        action="store_true",
+        help="Delete all files in bucket EXCEPT participant data (CSVs + Train folder with only id.bvh and metadata.txt)"
+    )
     
     args = parser.parse_args()
     
@@ -614,7 +803,74 @@ if __name__ == "__main__":
     if not bucket.exists():
         raise ValueError(f"Bucket '{args.bucket_name}' does not exist or is not accessible")
     
-    if args.eval_public:
+    if args.participant_data:
+        # =================================================================
+        # PARTICIPANT DATA MODE: Push CSVs + Training BVH files
+        # =================================================================
+        print(f"\n{'='*60}")
+        print("PARTICIPANT DATA MODE")
+        print("Pushing all data needed by competition participants")
+        if args.clean_bucket:
+            print("Will clean bucket after upload (delete non-participant data)")
+        print(f"{'='*60}")
+        
+        # Step 1: Push CSV files
+        push_csv_files(
+            data_dir=args.data_dir,
+            bucket_name=args.bucket_name,
+            project=args.project,
+            skip_existing=args.skip_existing
+        )
+        
+        # Step 2: Push training BVH files (only id.bvh + metadata.txt)
+        push_training_data_to_train_folder(
+            dataset_dir=args.train_dir,
+            bucket_name=args.bucket_name,
+            bucket_folder=args.train_folder,
+            project=args.project,
+            max_workers=args.max_workers,
+            skip_existing=args.skip_existing
+        )
+        
+        # Step 3: Clean bucket if requested
+        if args.clean_bucket:
+            cleanup_bucket_for_participants(
+                bucket=bucket,
+                train_folder=args.train_folder,
+                dry_run=args.dry_run,
+                max_workers=args.max_workers
+            )
+        
+        print(f"\n{'='*60}")
+        print("PARTICIPANT DATA COMPLETE")
+        print("Bucket now contains:")
+        print("  - train.csv, test.csv, sample_submission.csv")
+        print(f"  - {args.train_folder}/{{seq_id}}/{{seq_id}}.bvh + metadata.txt")
+        print(f"{'='*60}")
+    
+    elif args.clean_bucket and not args.participant_data:
+        # =================================================================
+        # CLEAN BUCKET MODE (standalone): Delete non-participant data
+        # =================================================================
+        cleanup_bucket_for_participants(
+            bucket=bucket,
+            train_folder=args.train_folder,
+            dry_run=args.dry_run,
+            max_workers=args.max_workers
+        )
+    
+    elif args.csv_files:
+        # =================================================================
+        # CSV FILES MODE: Push train.csv, test.csv, sample_submission.csv
+        # =================================================================
+        push_csv_files(
+            data_dir=args.data_dir,
+            bucket_name=args.bucket_name,
+            project=args.project,
+            skip_existing=args.skip_existing
+        )
+    
+    elif args.eval_public:
         # =================================================================
         # EVAL PUBLIC MODE: Push eval_dataset_public (metadata.txt only)
         # =================================================================
