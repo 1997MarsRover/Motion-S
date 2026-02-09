@@ -790,6 +790,28 @@ if __name__ == "__main__":
         action="store_true",
         help="Delete all files in bucket EXCEPT participant data (CSVs + Train folder with only id.bvh and metadata.txt)"
     )
+    parser.add_argument(
+        "--motion-feats",
+        action="store_true",
+        help="Push motion features (.npy files) to bucket"
+    )
+    parser.add_argument(
+        "--motion-feats-source",
+        type=str,
+        default="/home/anthony_signvrse/KaggleXsignvrse/data/motion-s_feats",
+        help="Source directory for motion features (default: data/motion-s_feats)"
+    )
+    parser.add_argument(
+        "--motion-feats-folder",
+        type=str,
+        default="motion-s_feats",
+        help="Target folder in bucket for motion features (default: motion-s_feats)"
+    )
+    parser.add_argument(
+        "--include-motion-feats",
+        action="store_true",
+        help="Include motion features when pushing participant data (use with --participant-data)"
+    )
     
     args = parser.parse_args()
     
@@ -810,6 +832,8 @@ if __name__ == "__main__":
         print(f"\n{'='*60}")
         print("PARTICIPANT DATA MODE")
         print("Pushing all data needed by competition participants")
+        if args.include_motion_feats:
+            print("Including motion features")
         if args.clean_bucket:
             print("Will clean bucket after upload (delete non-participant data)")
         print(f"{'='*60}")
@@ -832,7 +856,17 @@ if __name__ == "__main__":
             skip_existing=args.skip_existing
         )
         
-        # Step 3: Clean bucket if requested
+        # Step 3: Push motion features if requested
+        if args.include_motion_feats:
+            push_npy_to_folder(
+                source_dir=args.motion_feats_source,
+                bucket=bucket,
+                npy_folder=args.motion_feats_folder,
+                max_workers=args.max_workers,
+                skip_existing=args.skip_existing
+            )
+        
+        # Step 4: Clean bucket if requested
         if args.clean_bucket:
             cleanup_bucket_for_participants(
                 bucket=bucket,
@@ -846,6 +880,8 @@ if __name__ == "__main__":
         print("Bucket now contains:")
         print("  - train.csv, test.csv, sample_submission.csv")
         print(f"  - {args.train_folder}/{{seq_id}}/{{seq_id}}.bvh + metadata.txt")
+        if args.include_motion_feats:
+            print(f"  - {args.motion_feats_folder}/*.npy")
         print(f"{'='*60}")
     
     elif args.clean_bucket and not args.participant_data:
@@ -895,6 +931,29 @@ if __name__ == "__main__":
             max_workers=args.max_workers,
             skip_existing=args.skip_existing
         )
+    
+    elif args.motion_feats:
+        # =================================================================
+        # MOTION FEATS MODE: Push motion features (.npy files) to bucket
+        # =================================================================
+        print(f"\n{'='*60}")
+        print(f"MOTION FEATURES MODE")
+        print(f"  Source: {args.motion_feats_source}")
+        print(f"  Target folder: {args.motion_feats_folder}/")
+        print(f"  Bucket: {args.bucket_name}")
+        print(f"{'='*60}")
+        
+        push_npy_to_folder(
+            source_dir=args.motion_feats_source,
+            bucket=bucket,
+            npy_folder=args.motion_feats_folder,
+            max_workers=args.max_workers,
+            skip_existing=args.skip_existing
+        )
+        
+        print(f"\n{'='*60}")
+        print("MOTION FEATURES COMPLETE")
+        print(f"{'='*60}")
     
     elif args.npy_only:
         # =================================================================

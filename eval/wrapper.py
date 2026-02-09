@@ -583,7 +583,7 @@ class EvaluationWrapper:
         if features.shape[0] <= diversity_times:
             diversity_times = max(features.shape[0] // 2, 10)
         
-        return calculate_diversity(features, diversity_times)
+        return calculate_diversity(features, diversity_times, seed=42)
     
     def compute_r_precision(
         self,
@@ -614,9 +614,10 @@ class EvaluationWrapper:
         if num_samples == 0:
             return 0.0, 0.0, 0.0
         
-        # Shuffle indices for random batching
+        # Shuffle indices for random batching (seeded for reproducibility)
+        rng = np.random.RandomState(42)
         indices = np.arange(num_samples)
-        np.random.shuffle(indices)
+        rng.shuffle(indices)
         
         # Accumulate results across batches
         total_top1 = 0
