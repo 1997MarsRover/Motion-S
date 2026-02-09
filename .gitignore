@@ -1,34 +1,143 @@
-models/*
-data/*
-motion-s/*
-.venv/*
-momask-codes/
-wandb/
-momask-codes/*
-wandb/*__pycache__/
-*.pyc
-datasets/eng_sentences.tsv
-tokenizer_models/*
-quantization_models/*
-datasets/*
-SnapMoGen/
-SnapMoGen/*
-=3.8.7
-dataset/
-transformer_checkpoints/
-test_results_rvq/*
-notebook_output/*
-.ruff_cache/*
-uv.lock
-.gradio/*
-eval_dataset/*
-eval_dataset_public/*
-eval_dataset_private/*
+# ===================================
+# INTERNAL / PRIVATE - Not for public
+# ===================================
+
+# Dataset creation and preparation scripts (internal tooling)
+scripts/
+
+# Evaluation code and datasets (competition internal)
+eval/
+eval_dataset/
+eval_dataset_public/
+eval_dataset_private/
+eval_models/
+kaggle_eval_dataset/
+
+# Internal documentation (evaluation, dataset creation, internal planning)
+docs/EVALUATION_MODEL.md
+docs/EVALUATION_METRICS.md
+docs/EVALUATION_SUMMARY.md
+docs/TRAIN_EVALUATOR.md
+docs/DATASET_SPLIT_SETUP.md
+docs/DATA_PROCESSING.md
+docs/BUCKET_UPLOAD_GUIDE.md
+docs/TRAINING_PIPELINE.md
+docs/TRAINING_ORDER_COMPARISON.md
+docs/VALIDATION_ANALYSIS.md
+docs/IMPLEMENTATION_SUMMARY.md
+docs/INTEGRATION_STATUS.md
+docs/INTERPRETATION_RVQ_Test_Results.md
+docs/Kaggle Competition Proposal_ Text-to-Motion Generation for Sign Language.md
+docs/Signvrse-Kaggle Competition Project Plan Document.md
+docs/differences_.md
+docs/momask_codes.md
+docs/2305.00976v2.pdf
+docs/TMR: Text-to-Motion Retrieval Using Contrastive 3D Human Motion Synthesis.md
+
+# Solution and submission files (answers)
+solution.csv
+ground_truth_submission.csv
+
+# Split information
+splits/
 split_info.json
 
-splits/
+# Generated outputs in root
+generated_motion.mp4
+generated_motion_frames.png
 
+# Log files
+*.log
 stitching_pro.log
+
+# Config/credentials
 signvrse.json
-kaggle_eval_dataset/
-kaggle_eval_dataset/*
+
+# CSV data files in root
+filtered_low_fingerspelling.csv
+glossed_sentences_output.csv
+
+# Tokenizer markdown (internal)
+tokenizer.md
+
+# ===================================
+# BUILD / DEPENDENCIES / CACHE
+# ===================================
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Package managers
+uv.lock
+pip-log.txt
+
+# ===================================
+# LARGE FILES / DATA / MODELS
+# ===================================
+
+# Model weights and checkpoints
+models/
+transformer_checkpoints/
+tokenizer_models/
+quantization_models/
+
+# Data directories
+data/
+dataset/
+datasets/
+
+# External code/submodules
+motion-s/
+momask-codes/
+SnapMoGen/
+
+# Quantization outputs
+quantization/
+
+# Test results
+test_results_rvq/
+
+# Notebook outputs
+notebook_output/
+notebooks/
+
+# ===================================
+# IDE / TOOLS / MISC
+# ===================================
+
+# Ruff
+.ruff_cache/
+
+# Gradio
+.gradio/
+
+# Weights & Biases
+wandb/
+
+# Misc artifacts
+=3.8.7
+.cursorignore
