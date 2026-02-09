@@ -30,3 +30,5 @@ splits/
 
 stitching_pro.log
 signvrse.json
+kaggle_eval_dataset/
+kaggle_eval_dataset/*
