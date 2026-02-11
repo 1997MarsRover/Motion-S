@@ -160,3 +160,6 @@ uv run python -m transformer.train_transformer \
     --num_workers 4 \
     --output_dir residual_checkpoints
 ```
+
+This is a public excerpt/minimal version of work done at Signvrse 
+
